@@ -18,6 +18,7 @@ class QueryResponse(BaseModel):
     tool_names: list[str] = Field(default_factory=list)
     usage: dict = Field(default_factory=dict)
     latency_ms: int = 0
+    cached: bool = Field(False, description="是否命中语义缓存")
 
 
 class HealthResponse(BaseModel):

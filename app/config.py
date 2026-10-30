@@ -25,6 +25,10 @@ class Settings(BaseSettings):
     max_repair_attempts: int = 2
     max_agent_steps: int = 8
 
+    # 缓存（Redis 不可用时自动降级为无缓存）
+    redis_url: str = "redis://127.0.0.1:6379/0"
+    cache_ttl: int = 3600
+
     model_config = SettingsConfigDict(
         env_file=".env", env_file_encoding="utf-8", extra="ignore"
     )
