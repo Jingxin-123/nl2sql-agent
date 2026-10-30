@@ -41,8 +41,9 @@ query_result*.json
 verify_*.json
 test_result.json
 e2e_test.json
-evaluation_report.json
+evaluation_report*.json
 artifacts/
+artifacts_eval*.log
 data/export/
 
 # ============================================================

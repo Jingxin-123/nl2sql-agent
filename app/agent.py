@@ -31,6 +31,7 @@ SYSTEM_PROMPT = """你是一个「数据分析助手」，帮助业务人员用�
 - 绝不生成 INSERT/UPDATE/DELETE/DROP 等写语句，只能 SELECT
 - 字段名、表名必须与 search_schema 返回的结构一致，禁止臆造
 - 涉及指标（销售额、复购率、上月等）必须遵守指标口径定义
+- Top-N 类问题（"最多/最高/前 5 个"）必须写 ORDER BY + LIMIT N，不要用 LIMIT 1000 代替
 - 最终回答：先用一句话给出结论，再附上"执行的 SQL"（如结果为空说明原因）
 """
 
@@ -140,7 +141,10 @@ def _call_generate_sql(question: str, schema_context: str) -> str:
 要求：
 1. 只输出一条可执行的 SELECT 语句，不要任何解释、注释或 Markdown 代码块
 2. 字段名、表名必须与表结构完全一致
-3. 遵守指标口径定义；没有 LIMIT 时不要加（校验层会自动补）
+3. 遵守指标口径定义
+4. LIMIT 只用于表达业务语义上的 Top-N（"最多/最高/前 5 个"→ ORDER BY ... LIMIT 5，
+   "是谁/是哪个"→ LIMIT 1）。不要写 LIMIT 1000 之类的安全上限——
+   校验层会自动给无 LIMIT 的查询补上限，你写上限只会丢掉语义上的 Top-N
 """
     resp = chat(messages=[{"role": "user", "content": prompt}], temperature=0.1)
     sql = (resp.choices[0].message.content or "").strip()
