@@ -43,7 +43,6 @@ def fake_env(monkeypatch):
     impl = {
         "search_schema": lambda args: f"[schema] {args['question']}",
         "validate_sql": lambda args: f"{{'valid': True, 'reason': 'ok', 'sql': '{args['sql']}'}}",
-        "execute_sql": lambda args: f"[执行成功] 1 行（sql={args['sql']}）",
         "repair_sql": lambda args: f"SELECT 1 -- repaired from {args['last_sql']}",
     }
 
@@ -53,6 +52,21 @@ def fake_env(monkeypatch):
             return _fn(args)
         monkeypatch.setitem(agent.TOOL_IMPL, name, wrapped)
 
+    # execute_sql 走独立通道（Agent 需要保留原始结果给前端），patch 到 sql_tools 上
+    fake_result = {
+        "ok": True,
+        "columns": ["cnt"],
+        "rows": [{"cnt": 100}],
+        "row_count": 1,
+        "latency_ms": 3,
+        "sql": "SELECT COUNT(*) AS cnt FROM `user` LIMIT 1000",
+    }
+
+    def fake_execute(sql: str):
+        calls.append("execute_sql")
+        return fake_result
+
+    monkeypatch.setattr(agent.sql_tools, "execute_sql", fake_execute)
     monkeypatch.setattr(agent, "_call_generate_sql",
                         lambda q, ctx: (calls.append("generate_sql"), "SELECT COUNT(*) AS cnt FROM `user`")[1])
     return calls
@@ -115,10 +129,10 @@ def test_repair_capped_at_max_attempts(monkeypatch, fake_env) -> None:
 
 def test_tool_exception_does_not_crash(monkeypatch, fake_env) -> None:
     """工具抛异常时应转为工具结果回喂 LLM，而不是让整个请求 500。"""
-    def boom(args):
+    def boom(sql):
         raise RuntimeError("数据库炸了")
 
-    monkeypatch.setitem(agent.TOOL_IMPL, "execute_sql", boom)
+    monkeypatch.setattr(agent.sql_tools, "execute_sql", boom)
     _install_responses(monkeypatch, [
         _tool_resp("execute_sql", '{"sql": "SELECT 1"}', "c1"),
         _text_resp("查询失败，请稍后重试。"),
@@ -157,3 +171,31 @@ def test_max_steps_guard(monkeypatch, fake_env) -> None:
 
     assert out.get("truncated") is True
     assert len(out["steps"]) == settings.max_agent_steps
+
+
+# ---------- 结构化结果回传（前端表格/图表依赖） ----------
+
+def test_run_returns_structured_result(monkeypatch, fake_env) -> None:
+    """Agent 必须把 execute_sql 的原始结果带回，而不是只给 200 字预览。"""
+    _install_responses(monkeypatch, [
+        _tool_resp("execute_sql", '{"sql": "SELECT COUNT(*) AS cnt FROM `user`"}', "c1"),
+        _text_resp("一共 100 个用户。"),
+    ])
+
+    out = agent.run("一共有多少个用户？")
+
+    assert out["result"] is not None
+    assert out["result"]["columns"] == ["cnt"]
+    assert out["result"]["rows"] == [{"cnt": 100}]
+    assert out["result"]["row_count"] == 1
+
+
+def test_run_result_is_none_without_execution(monkeypatch, fake_env) -> None:
+    """只有检索、没有真正执行 SQL 时，不应编造结果。"""
+    _install_responses(monkeypatch, [
+        _tool_resp("search_schema", '{"question": "x"}', "c1"),
+        _text_resp("暂时无法回答。"),
+    ])
+
+    out = agent.run("随便问问")
+    assert out["result"] is None

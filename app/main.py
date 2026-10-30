@@ -14,8 +14,10 @@ from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 
 from app import agent, auth, cache, rewrite as rewrite_mod, schema_retriever, sql_tools
+from app import chart as chart_mod
 from app import session as session_mod
 from app.config import settings
 from app.schemas import (
@@ -40,6 +42,10 @@ app = FastAPI(
 def index():
     """返回可视化查询界面。"""
     return FileResponse(STATIC_DIR / "index.html")
+
+
+# 静态资源（本地内置 ECharts，避免演示环境访问不了 CDN）
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
 @app.get("/health", response_model=HealthResponse, tags=["meta"])
@@ -113,6 +119,8 @@ def query(req: QueryRequest, user: dict = Depends(auth.require_user)) -> QueryRe
                 answer=hit.get("answer", ""),
                 sql=hit.get("sql"),
                 result=hit.get("result"),
+                chart_type=hit.get("chart_type"),
+                chart=hit.get("chart"),
                 steps=[],  # 缓存命中没有真实工具调用过程，不伪造 trace
                 tool_names=hit.get("tool_names", []),
                 # 命中缓存没有产生任何 LLM 调用，token 必须归零，
@@ -137,11 +145,17 @@ def query(req: QueryRequest, user: dict = Depends(auth.require_user)) -> QueryRe
             sql = s["arguments"].get("sql")
             break
 
+    # 结构化结果 + 图表判定：把 execute_sql 的真实结果回传，前端才能画图
+    exec_result = result.get("result")
+    chart_type = chart_mod.choose_chart_type(exec_result)
+
     resp = QueryResponse(
         question=req.question,
         answer=result["answer"],
         sql=sql,
-        result=None,
+        result=exec_result,
+        chart_type=chart_type,
+        chart=chart_mod.build_chart_payload(exec_result, chart_type),
         steps=result["steps"] if req.debug else [],
         tool_names=result["tool_names"],
         usage=result["usage"],
@@ -163,6 +177,8 @@ def query(req: QueryRequest, user: dict = Depends(auth.require_user)) -> QueryRe
                 "answer": resp.answer,
                 "sql": resp.sql,
                 "result": resp.result,
+                "chart_type": resp.chart_type,
+                "chart": resp.chart,
                 "tool_names": resp.tool_names,
                 "usage": resp.usage,
                 "latency_ms": resp.latency_ms,

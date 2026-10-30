@@ -116,13 +116,10 @@ TOOLS: list[dict] = [
     },
 ]
 
-# 工具名 -> 本地实现
+# 工具名 -> 本地实现（execute_sql 单独处理：需要保留原始结果给前端画图）
 TOOL_IMPL = {
     "search_schema": lambda args: schema_retriever.search_schema(args["question"]),
     "validate_sql": lambda args: str(sql_tools.validate_sql(args["sql"])),
-    "execute_sql": lambda args: sql_tools.summarize_result(
-        sql_tools.execute_sql(args["sql"])
-    ),
     "repair_sql": lambda args: repair_mod.repair_sql(
         args["question"],
         args["error_type"],
@@ -155,23 +152,30 @@ def _call_generate_sql(question: str, schema_context: str) -> str:
     return sql.strip()
 
 
-def _dispatch(name: str, arguments: dict) -> tuple[str, float]:
-    """执行一个工具调用，返回 (结果文本, 耗时ms)。
+def _dispatch(name: str, arguments: dict) -> tuple[str, float, dict | None]:
+    """执行一个工具调用，返回 (结果文本, 耗时ms, 原始执行结果)。
+
+    原始执行结果只在 execute_sql 成功时非空，用于把结构化数据回传给前端
+    （图表/表格渲染需要 rows，而不是 200 字的文本预览）。
 
     LLM 可能漏传参数，这里兜底：异常作为工具结果返回，让 LLM 自行修正，
     而不是让整个 Agent 流程崩溃。
     """
     start = time.time()
+    raw: dict | None = None
     try:
         if name == "generate_sql":
             out = _call_generate_sql(arguments["question"], arguments["schema_context"])
+        elif name == "execute_sql":
+            raw = sql_tools.execute_sql(arguments["sql"])
+            out = sql_tools.summarize_result(raw)
         else:
             out = TOOL_IMPL[name](arguments)
     except KeyError as e:
         out = f"[工具参数缺失] {name} 缺少参数: {e}，请补全参数后重试"
     except Exception as e:
         out = f"[工具执行异常] {name}: {e}"
-    return str(out), (time.time() - start) * 1000
+    return str(out), (time.time() - start) * 1000, raw
 
 
 def run(question: str, debug: bool = False,
@@ -192,6 +196,8 @@ def run(question: str, debug: bool = False,
     # 编排层硬限制：repair_sql 最多执行 max_repair_attempts 次（默认 2），
     # 达到上限后拒绝继续修复，避免无限重写死循环
     repair_count = 0
+    # 最后一次成功执行的结构化结果（给前端渲染表格/图表用）
+    last_result: dict | None = None
 
     for _ in range(settings.max_agent_steps):
         resp = chat(messages=messages, tools=TOOLS)
@@ -218,9 +224,11 @@ def run(question: str, debug: bool = False,
                     )
                     latency = 0.0
                 else:
-                    out, latency = _dispatch(name, arguments)
+                    out, latency, raw = _dispatch(name, arguments)
                     if name == "repair_sql":
                         repair_count += 1
+                    if raw and raw.get("ok"):
+                        last_result = raw  # 保留最后一次成功执行的完整结果
 
                 steps.append(
                     {
@@ -255,6 +263,7 @@ def run(question: str, debug: bool = False,
             "usage": usage_total,
             "latency_ms": latency_ms,
             "tool_names": [s["tool"] for s in steps],
+            "result": sql_tools.to_transport(last_result),
         }
 
     latency_ms = int((time.time() - start) * 1000)
@@ -266,6 +275,7 @@ def run(question: str, debug: bool = False,
         "latency_ms": latency_ms,
         "tool_names": [s["tool"] for s in steps],
         "truncated": True,
+        "result": sql_tools.to_transport(last_result),
     }
 
 

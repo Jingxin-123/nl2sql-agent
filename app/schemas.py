@@ -16,7 +16,13 @@ class QueryResponse(BaseModel):
     question: str
     answer: str
     sql: Optional[str] = None  # 最后执行的 SQL（可从 steps 中提取）
-    result: Optional[dict] = None
+    result: Optional[dict] = Field(
+        None, description="结构化查询结果 {columns, rows, row_count, truncated, sql}"
+    )
+    chart_type: Optional[str] = Field(
+        None, description="建议的可视化方式：number / line / bar / table"
+    )
+    chart: Optional[dict] = Field(None, description="前端可直接渲染的图表数据")
     steps: list[dict] = Field(default_factory=list)
     tool_names: list[str] = Field(default_factory=list)
     usage: dict = Field(default_factory=dict)

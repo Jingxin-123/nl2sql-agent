@@ -8,7 +8,10 @@
 5. 只读账号兜底（db.py），即使校验被绕过也无法写库
 6. 执行超时保护
 """
+import datetime
 import time
+from decimal import Decimal
+from typing import Any
 
 import pymysql
 import sqlglot
@@ -161,3 +164,42 @@ def summarize_result(result: dict, max_preview: int = 10) -> str:
     total = result["row_count"]
     tail = f"……共 {total} 行，仅展示前 {len(preview)} 行" if total > len(preview) else ""
     return f"[执行成功] {total} 行\n列: {header}\n" + "\n".join(body) + (tail or "")
+
+
+# ---------- 结果序列化（返回给前端 / 写入缓存） ----------
+
+def _jsonable(value: Any) -> Any:
+    """把 MySQL 返回的特殊类型转成可 JSON 序列化的值。"""
+    if isinstance(value, Decimal):
+        return float(value)
+    if isinstance(value, datetime.datetime):
+        return value.strftime("%Y-%m-%d %H:%M:%S") if value.time() else value.strftime("%Y-%m-%d")
+    if isinstance(value, datetime.date):
+        return value.isoformat()
+    if isinstance(value, datetime.timedelta):
+        return str(value)
+    if isinstance(value, (bytes, bytearray)):
+        return value.decode("utf-8", "replace")
+    return value
+
+
+def to_transport(result: dict | None, max_rows: int = 500) -> dict | None:
+    """执行结果 -> 前端可用的结构（类型归一化 + 行数裁剪）。
+
+    必须做类型归一化：DECIMAL 是 Decimal、DATETIME 是 datetime，
+    既不能被 FastAPI 正确序列化，也无法写进 Redis（json.dumps 会抛异常）。
+    """
+    if not result or not result.get("ok"):
+        return None
+    columns: list[str] = result.get("columns") or []
+    rows = (result.get("rows") or [])[:max_rows]
+    total = result.get("row_count", len(rows))
+    return {
+        "columns": columns,
+        "rows": [{c: _jsonable(r.get(c)) for c in columns} for r in rows],
+        "row_count": total,
+        "returned_rows": len(rows),
+        "truncated": total > len(rows),
+        "latency_ms": result.get("latency_ms", 0),
+        "sql": result.get("sql"),
+    }

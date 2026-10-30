@@ -94,6 +94,16 @@
   .step .prev { color: var(--text-2); font-size: 12px; margin-top: 2px; word-break: break-all;
     font-family: var(--mono); max-height: 48px; overflow: hidden; }
   .error { background: #fef2f2; border: 1px solid #fecaca; color: var(--err); }
+  .chart { width: 100%; height: 320px; margin-top: 6px; }
+  .bignum { font-size: 40px; font-weight: 700; color: var(--primary); line-height: 1.2; }
+  .bignum span { font-size: 13px; font-weight: 400; color: var(--text-2); margin-left: 8px; }
+  .tbl-wrap { overflow-x: auto; margin-top: 8px; border: 1px solid var(--border); border-radius: 10px; }
+  table { border-collapse: collapse; width: 100%; font-size: 13px; }
+  th, td { padding: 7px 12px; text-align: left; white-space: nowrap; border-bottom: 1px solid var(--border); }
+  th { background: #f8fafc; color: var(--text-2); font-weight: 600; position: sticky; top: 0; }
+  tr:last-child td { border-bottom: none; }
+  tbody tr:hover { background: var(--primary-soft); }
+  .trunc-note { font-size: 12px; color: var(--text-2); padding: 6px 2px; }
   .hidden { display: none; }
   footer { text-align: center; color: var(--text-2); font-size: 12px; padding: 20px; }
   @keyframes spin { to { transform: rotate(360deg); } }
@@ -144,6 +154,7 @@
 
   <footer>数据分析助手 Agent · FastAPI + sqlglot + Function Calling</footer>
 
+<script src="/static/vendor/echarts.min.js"></script>
 <script>
 const $ = (id) => document.getElementById(id);
 const textarea = $("q"), btn = $("go"), status = $("status"), resultBox = $("result");
@@ -255,6 +266,74 @@ function renderMd(s) {
   return esc(s || "").replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
 }
 
+// ---------- 结果表格 ----------
+function tableHtml(result) {
+  const cols = result.columns || [], rows = result.rows || [];
+  if (!cols.length || !rows.length) return "";
+  let html = '<div class="tbl-wrap"><table><thead><tr>';
+  cols.forEach(c => { html += '<th>' + esc(String(c)) + '</th>'; });
+  html += '</tr></thead><tbody>';
+  rows.forEach(r => {
+    html += '<tr>';
+    cols.forEach(c => {
+      const v = r[c];
+      html += '<td>' + esc(v === null || v === undefined ? "-" : String(v)) + '</td>';
+    });
+    html += '</tr>';
+  });
+  html += '</tbody></table></div>';
+  if (result.truncated) {
+    html += '<div class="trunc-note">共 ' + result.row_count + ' 行，仅展示前 ' + rows.length + ' 行</div>';
+  }
+  return html;
+}
+
+// ---------- 图表渲染（ECharts）----------
+let chartInstance = null;
+
+// 本地 ECharts 没加载成功时回退到公共 CDN（内网/离线环境仍可用本地文件）
+function ensureEcharts(cb) {
+  if (window.echarts) return cb();
+  const s = document.createElement("script");
+  s.src = "https://cdn.jsdelivr.net/npm/echarts@5/dist/echarts.min.js";
+  s.onload = cb;
+  s.onerror = () => { const el = document.getElementById("chart"); if (el) el.innerHTML = "图表库加载失败（离线环境请确认 /static/vendor/echarts.min.js 存在）"; };
+  document.head.appendChild(s);
+}
+
+function drawChart(d) {
+  const el = document.getElementById("chart");
+  if (!el || !d.chart) return;
+  ensureEcharts(() => {
+    if (!window.echarts) return;
+    if (chartInstance) { chartInstance.dispose(); chartInstance = null; }
+
+    chartInstance = echarts.init(el);
+    const isLine = d.chart_type === "line";
+    chartInstance.setOption({
+      tooltip: { trigger: "axis" },
+      legend: { top: 0, textStyle: { fontSize: 12 } },
+      grid: { left: 48, right: 24, top: 40, bottom: 40 },
+      xAxis: {
+        type: "category",
+        name: d.chart.x_name || "",
+        data: d.chart.x || [],
+        axisLabel: { fontSize: 11, rotate: (d.chart.x || []).length > 8 ? 30 : 0 },
+      },
+      yAxis: { type: "value", axisLabel: { fontSize: 11 } },
+      series: (d.chart.series || []).map(s => ({
+        name: s.name,
+        type: isLine ? "line" : "bar",
+        smooth: isLine,
+        symbolSize: 5,
+        data: s.data,
+        barMaxWidth: 36,
+      })),
+    });
+    window.addEventListener("resize", () => chartInstance && chartInstance.resize());
+  });
+}
+
 function render(d) {
   let html = '<div class="card"><h3>💬 结论</h3><div class="answer">' + renderMd(d.answer) + '</div>';
 
@@ -265,6 +344,25 @@ function render(d) {
 
   if (d.sql) {
     html += '<h3 style="margin-top:14px;">🧾 执行的 SQL</h3><div class="sql">' + esc(d.sql) + '</div>';
+  }
+
+  // ---------- 结果可视化 ----------
+  if (d.chart_type === "number" && d.chart) {
+    html += '<h3 style="margin-top:14px;">📈 结果</h3>' +
+      '<div class="bignum">' + esc(String(d.chart.value)) +
+      '<span>' + esc(d.chart.label || "") + '</span></div>';
+  } else if (d.chart) {
+    html += '<h3 style="margin-top:14px;">📈 结果图表</h3><div id="chart" class="chart"></div>';
+  }
+
+  if (d.result && d.result.rows && d.result.rows.length) {
+    // 有图时表格只在行数不多时附上，避免页面过长
+    const showTable = !d.chart || d.chart_type === "table" || d.result.rows.length <= 50;
+    if (showTable) {
+      html += '<h3 style="margin-top:14px;">📋 查询结果</h3>' + tableHtml(d.result);
+    }
+  } else if (d.chart_type) {
+    html += '<div class="trunc-note">查询结果为空（0 行）</div>';
   }
 
   html += '<div class="meta">';
@@ -320,6 +418,7 @@ async function query() {
     } else {
       if (data.session_id) setSid(data.session_id);
       resultBox.innerHTML = render(data);
+      drawChart(data);
     }
     status.textContent = "";
   } catch (e) {
