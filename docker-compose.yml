@@ -1,5 +1,5 @@
 # 数据分析助手 Agent - Docker Compose 一键部署
-# 用法：docker compose up -d
+# 用法：cp .env.example .env && 填好 LLM_API_KEY / DB_ADMIN_PASSWORD / AUTH_PASS && docker compose up -d
 # 说明：首次启动会自动执行 data/init.sql 建库建表；测试数据请另行运行
 #       docker compose exec app python scripts/init_db.py 灌入
 services:
@@ -21,23 +21,50 @@ services:
       timeout: 3s
       retries: 20
 
+  # 语义缓存。不启动也能跑：app 侧会自动降级为无缓存
+  redis:
+    image: redis:7-alpine
+    container_name: nl2sql-redis
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
   app:
     build: .
     container_name: nl2sql-agent
     depends_on:
       mysql:
         condition: service_healthy
+      redis:
+        condition: service_healthy
     environment:
       DB_HOST: mysql
       DB_PORT: 3306
       DB_USER: nl2sql_readonly
-      DB_PASSWORD: nl2sql_readonly_pwd
+      DB_PASSWORD: ${DB_PASSWORD:-nl2sql_readonly_pwd}
       DB_NAME: nl2sql_demo
       LLM_API_KEY: ${LLM_API_KEY:-}
       LLM_BASE_URL: ${LLM_BASE_URL:-https://ark.cn-beijing.volces.com/api/v3}
       LLM_MODEL: ${LLM_MODEL:-deepseek-v3}
+      REDIS_URL: redis://redis:6379/0
+      CACHE_TTL: ${CACHE_TTL:-3600}
+      # 鉴权：AUTH_PASS 留空则关闭鉴权（接口裸奔，仅限内网调试）
+      JWT_SECRET: ${JWT_SECRET:-}
+      AUTH_USER: ${AUTH_USER:-admin}
+      AUTH_PASS: ${AUTH_PASS:-}
+      MAX_RESULT_ROWS: ${MAX_RESULT_ROWS:-1000}
+      MAX_REPAIR_ATTEMPTS: ${MAX_REPAIR_ATTEMPTS:-2}
+      MAX_AGENT_STEPS: ${MAX_AGENT_STEPS:-8}
     ports:
       - "8000:8000"
 
 volumes:
   mysql_data:
+  redis_data:
