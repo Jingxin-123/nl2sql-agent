@@ -174,12 +174,18 @@ def _dispatch(name: str, arguments: dict) -> tuple[str, float]:
     return str(out), (time.time() - start) * 1000
 
 
-def run(question: str, debug: bool = False) -> dict:
-    """Agent 主循环。返回完整执行记录。"""
-    messages: list[dict] = [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": question},
-    ]
+def run(question: str, debug: bool = False,
+        history: list[dict] | None = None) -> dict:
+    """Agent 主循环。返回完整执行记录。
+
+    history: 多轮对话历史（[{"role": "user"/"assistant", "content": ...}]），
+    会被插到 system 之后、当前问题之前，让 Agent 理解追问语境。
+    """
+    messages: list[dict] = [{"role": "system", "content": SYSTEM_PROMPT}]
+    if history:
+        # 只取最近若干轮，避免历史过长挤占上下文与 token 预算
+        messages.extend(history[-4:])
+    messages.append({"role": "user", "content": question})
     steps: list[dict] = []
     usage_total = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
     start = time.time()

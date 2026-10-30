@@ -2,9 +2,11 @@
 
 接口：
 - POST /api/login       登录换取 JWT
-- POST /api/query       自然语言查数（需 Bearer token，带语义缓存）
+- POST /api/query       自然语言查数（需 Bearer token，带语义缓存 + 多轮对话）
+- POST /api/session/reset 清空会话历史
 - GET  /api/schema      数据库 Schema 概览
 - GET  /api/cache/stats 缓存命中统计
+- GET  /api/session/stats 会话统计
 - GET  /health          健康检查
 - GET  /                Swagger 文档入口说明
 """
@@ -13,7 +15,8 @@ from pathlib import Path
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.responses import FileResponse
 
-from app import agent, auth, cache, schema_retriever, sql_tools
+from app import agent, auth, cache, rewrite as rewrite_mod, schema_retriever, sql_tools
+from app import session as session_mod
 from app.config import settings
 from app.schemas import (
     HealthResponse,
@@ -90,26 +93,40 @@ def query(req: QueryRequest, user: dict = Depends(auth.require_user)) -> QueryRe
             detail="未配置 LLM_API_KEY，请在项目根目录 .env 中填写火山方舟/DeepSeek API Key 后重启服务。",
         )
 
-    # 1) 先查语义缓存：命中则 0 次 LLM 调用直接返回
-    hit = cache.get(req.question)
-    if hit:
-        return QueryResponse(
-            question=req.question,
-            answer=hit.get("answer", ""),
-            sql=hit.get("sql"),
-            result=hit.get("result"),
-            steps=[],  # 缓存命中没有真实工具调用过程，不伪造 trace
-            tool_names=hit.get("tool_names", []),
-            # 命中缓存没有产生任何 LLM 调用，token 必须归零，
-            # 否则统计里会把首次调用的消耗重复计入
-            usage={"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
-            latency_ms=0,
-            cached=True,
-        )
+    # 0) 会话：沿用传入的 session_id，首次调用则新建
+    sid = session_mod.ensure_session(req.session_id)
+    history = session_mod.get_history(sid)
+    is_first_turn = not history
 
-    # 2) miss：走完整 Agent 流程
+    # 1) 指代消解：有历史才改写，把「那它的复购率呢」补全成独立问题
+    resolved_question = req.question
+    if not is_first_turn:
+        resolved_question = rewrite_mod.rewrite(req.question, history)
+
+    # 2) 语义缓存：只对首轮问题启用（多轮答案依赖上文，用原问题当 key 会串味）
+    if is_first_turn:
+        hit = cache.get(req.question)
+        if hit:
+            session_mod.append_turn(sid, req.question, hit.get("answer", ""), hit.get("sql"))
+            return QueryResponse(
+                question=req.question,
+                answer=hit.get("answer", ""),
+                sql=hit.get("sql"),
+                result=hit.get("result"),
+                steps=[],  # 缓存命中没有真实工具调用过程，不伪造 trace
+                tool_names=hit.get("tool_names", []),
+                # 命中缓存没有产生任何 LLM 调用，token 必须归零，
+                # 否则统计里会把首次调用的消耗重复计入
+                usage={"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+                latency_ms=0,
+                cached=True,
+                session_id=sid,
+                rewritten_question=resolved_question,
+            )
+
+    # 3) miss：走完整 Agent 流程（带上历史，让工具调用理解语境）
     try:
-        result = agent.run(req.question)
+        result = agent.run(resolved_question, history=history)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Agent 执行异常: {e}")
 
@@ -130,10 +147,16 @@ def query(req: QueryRequest, user: dict = Depends(auth.require_user)) -> QueryRe
         usage=result["usage"],
         latency_ms=result["latency_ms"],
         cached=False,
+        session_id=sid,
+        rewritten_question=resolved_question,
     )
 
-    # 3) 只缓存成功回答：空回答、被截断（未走完流程）都不写缓存
-    if resp.answer and not result.get("truncated"):
+    # 4) 记录本轮对话，供下一轮指代消解使用
+    session_mod.append_turn(sid, req.question, resp.answer, resp.sql,
+                            rewritten=resolved_question if not is_first_turn else None)
+
+    # 5) 只缓存成功回答：空回答、被截断（未走完流程）都不写缓存
+    if is_first_turn and resp.answer and not result.get("truncated"):
         cache.set(
             req.question,
             {
@@ -147,6 +170,19 @@ def query(req: QueryRequest, user: dict = Depends(auth.require_user)) -> QueryRe
         )
 
     return resp
+
+
+@app.post("/api/session/reset", tags=["query"])
+def reset_session(req: QueryRequest, user: dict = Depends(auth.require_user)) -> dict:
+    """清空会话历史，开始新对话。"""
+    if not req.session_id:
+        return {"reset": False, "reason": "未提供 session_id"}
+    return {"reset": session_mod.reset(req.session_id), "session_id": req.session_id}
+
+
+@app.get("/api/session/stats", tags=["query"])
+def session_stats() -> dict:
+    return session_mod.stats()
 
 
 @app.get("/api/cache/stats", tags=["query"])

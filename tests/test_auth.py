@@ -69,7 +69,7 @@ def test_tampered_token_rejected(enabled_auth) -> None:
 
 def test_token_signed_by_other_secret_rejected(enabled_auth, monkeypatch) -> None:
     forged = jwt.encode({"sub": "admin", "exp": int(time.time()) + 600},
-                        "attacker-secret", algorithm="HS256")
+                        "attacker-secret-0123456789-abcdefghijklmnop", algorithm="HS256")
     with pytest.raises(HTTPException) as exc:
         auth.verify_token(forged)
     assert exc.value.status_code == 401

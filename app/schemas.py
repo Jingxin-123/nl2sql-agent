@@ -7,6 +7,9 @@ from pydantic import BaseModel, Field
 class QueryRequest(BaseModel):
     question: str = Field(..., min_length=1, max_length=500, description="自然语言问题")
     debug: bool = Field(False, description="是否返回完整工具调用过程")
+    session_id: Optional[str] = Field(
+        None, max_length=64, description="会话 ID；不传则新建会话，多轮追问需沿用同一 ID"
+    )
 
 
 class QueryResponse(BaseModel):
@@ -19,6 +22,10 @@ class QueryResponse(BaseModel):
     usage: dict = Field(default_factory=dict)
     latency_ms: int = 0
     cached: bool = Field(False, description="是否命中语义缓存")
+    session_id: Optional[str] = Field(None, description="会话 ID，追问时回传")
+    rewritten_question: Optional[str] = Field(
+        None, description="指代消解后实际用于生成 SQL 的问题（无历史时同原问题）"
+    )
 
 
 class HealthResponse(BaseModel):

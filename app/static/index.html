@@ -72,6 +72,8 @@
   }
   .btn:hover { opacity: .88; }
   .btn:disabled { opacity: .5; cursor: not-allowed; }
+  .btn.ghost { background: #fff; color: var(--text-2); border: 1px solid var(--border); }
+  .btn.ghost:hover { color: var(--primary); border-color: var(--primary); }
   .status { font-size: 13px; color: var(--text-2); }
   .status.loading { color: var(--primary); }
   .card {
@@ -129,7 +131,10 @@
           <span class="chip">一共有多少个用户？</span>
           <span class="chip">有多少复购用户？</span>
         </div>
-        <button class="btn" id="go">查询</button>
+        <div style="display:flex;gap:8px;">
+          <button class="btn ghost" id="newchat">新对话</button>
+          <button class="btn" id="go">查询</button>
+        </div>
       </div>
       <div class="status" id="status" style="margin-top:10px;"></div>
     </div>
@@ -142,6 +147,30 @@
 <script>
 const $ = (id) => document.getElementById(id);
 const textarea = $("q"), btn = $("go"), status = $("status"), resultBox = $("result");
+
+// ---------- 会话（多轮追问沿用同一个 session_id）----------
+const SID_KEY = "nl2sql_sid";
+const getSid = () => sessionStorage.getItem(SID_KEY) || "";
+function setSid(sid) {
+  if (sid) sessionStorage.setItem(SID_KEY, sid);
+  else sessionStorage.removeItem(SID_KEY);
+}
+
+async function newChat() {
+  const sid = getSid();
+  if (sid && getToken()) {
+    try {
+      await fetch("/api/session/reset", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Authorization": "Bearer " + getToken() },
+        body: JSON.stringify({ question: "-", session_id: sid }),
+      });
+    } catch (e) { /* 清空失败不影响本地重置 */ }
+  }
+  setSid("");
+  resultBox.innerHTML = "";
+  status.textContent = "已开启新对话，上文已清空";
+}
 
 // ---------- 登录态（token 存 sessionStorage，关闭标签页即失效）----------
 const TOKEN_KEY = "nl2sql_token";
@@ -229,12 +258,18 @@ function renderMd(s) {
 function render(d) {
   let html = '<div class="card"><h3>💬 结论</h3><div class="answer">' + renderMd(d.answer) + '</div>';
 
+  // 指代消解结果：追问被补全时展示出来，方便确认"它"到底指谁
+  if (d.rewritten_question && d.rewritten_question !== d.question) {
+    html += '<div class="meta"><span>🧠 改写为：' + esc(d.rewritten_question) + '</span></div>';
+  }
+
   if (d.sql) {
     html += '<h3 style="margin-top:14px;">🧾 执行的 SQL</h3><div class="sql">' + esc(d.sql) + '</div>';
   }
 
   html += '<div class="meta">';
   html += '<span>⏱ ' + (d.latency_ms / 1000).toFixed(1) + 's</span>';
+  if (d.cached) html += '<span>⚡ 缓存命中（0 token）</span>';
   if (d.usage) html += '<span>🔤 ' + d.usage.total_tokens + ' tokens</span>';
   if (d.tool_names) html += '<span>🔧 ' + d.tool_names.join(" → ") + '</span>';
   html += '</div>';
@@ -272,7 +307,7 @@ async function query() {
     const resp = await fetch("/api/query", {
       method: "POST",
       headers: headers,
-      body: JSON.stringify({ question: question, debug: true }),
+      body: JSON.stringify({ question: question, debug: true, session_id: getSid() || null }),
     });
     const data = await resp.json();
     if (resp.status === 401) {
@@ -283,6 +318,7 @@ async function query() {
       const detail = typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail);
       resultBox.innerHTML = '<div class="card error"><h3>❌ 查询失败</h3><div class="answer">' + esc(detail) + '</div></div>';
     } else {
+      if (data.session_id) setSid(data.session_id);
       resultBox.innerHTML = render(data);
     }
     status.textContent = "";
@@ -296,6 +332,7 @@ async function query() {
 }
 
 btn.addEventListener("click", query);
+$("newchat").addEventListener("click", newChat);
 $("btn-login").addEventListener("click", login);
 $("auth-pass").addEventListener("keydown", (e) => { if (e.key === "Enter") login(); });
 textarea.addEventListener("keydown", (e) => { if ((e.ctrlKey || e.metaKey) && e.key === "Enter") query(); });
