@@ -1,0 +1,56 @@
+# ============ 语义层：核心指标口径 ============
+# 只维护核心 5-8 个指标；生成 SQL 时必须遵守这些口径
+metrics:
+  销售额:
+    definition: orders.amount 求和（status='paid' 的订单，排除退款）
+    formula: SUM(orders.amount) WHERE orders.status = 'paid'
+    synonyms: [sales, revenue, 营收, 成交额, gmv]
+  下单量:
+    definition: orders 表的订单总数
+    formula: COUNT(orders.id)
+    synonyms: [orders, 订单数, 单量, order count]
+  复购率:
+    definition: 购买次数>=2 的用户数 / 总购买用户数
+    formula: "COUNT(DISTINCT CASE WHEN 下单次数>=2 THEN user_id END) / COUNT(DISTINCT user_id)"
+    synonyms: [repurchase, 回购, 复购]
+  上月:
+    definition: 当前月的上一个自然月
+    formula: "DATE_FORMAT(DATE_SUB(CURDATE(), INTERVAL 1 MONTH), '%Y-%m')"
+    synonyms: [last month, 上个月]
+  客单价 ARPU:
+    definition: 总销售额 / 总购买用户数
+    formula: SUM(amount) / COUNT(DISTINCT user_id)
+    synonyms: [arpu, 人均消费, 客单价]
+  退款:
+    definition: orders.status = 'refunded' 的订单
+    formula: orders.status = 'refunded'
+    synonyms: [refund, 退货, 退款]
+
+# ============ 表关系提示（人为维护的 join 指引） ============
+schema_tips:
+  - user.id 与 orders.user_id 关联（一个用户多笔订单）
+  - product.id 与 orders.product_id / order_item.product_id 关联
+  - category.id 与 product.category_id 关联
+  - order_item.order_id 与 orders.id 关联
+
+# ============ 历史 SQL 示例（风格参考，防列名幻觉） ============
+history_sql:
+  - question: 上月销售额
+    sql: "SELECT SUM(amount) AS total_sales FROM orders WHERE DATE_FORMAT(order_time, '%Y-%m') = DATE_FORMAT(DATE_SUB(CURDATE(), INTERVAL 1 MONTH), '%Y-%m') AND status = 'paid'"
+  - question: 每个类目的销售额
+    sql: "SELECT c.name, SUM(o.amount) AS sales FROM category c JOIN product p ON p.category_id = c.id JOIN orders o ON o.product_id = p.id GROUP BY c.id, c.name ORDER BY sales DESC"
+
+# ============ 列同义词（字段不存在时的定向修复映射） ============
+column_synonyms:
+  下单时间: order_time
+  金额: amount
+  价格: price
+  注册时间: register_time
+  上架时间: on_sale_time
+  类目: category_id
+  用户: user_id
+  商品: product_id
+  sale_amount: amount
+  create_time: order_time
+  username: name
+  sex: gender

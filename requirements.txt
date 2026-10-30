@@ -1,0 +1,10 @@
+# 数据分析助手 Agent - Python 依赖
+fastapi>=0.115
+uvicorn[standard]>=0.30
+pydantic>=2.7
+pydantic-settings>=2.3
+sqlglot>=25.0
+pymysql>=1.1
+cryptography>=42.0
+openai>=1.30
+PyYAML>=6.0

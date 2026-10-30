@@ -1,0 +1,43 @@
+# 数据分析助手 Agent - Docker Compose 一键部署
+# 用法：docker compose up -d
+# 说明：首次启动会自动执行 data/init.sql 建库建表；测试数据请另行运行
+#       docker compose exec app python scripts/init_db.py 灌入
+services:
+  mysql:
+    image: mysql:8.0
+    container_name: nl2sql-mysql
+    environment:
+      MYSQL_ROOT_PASSWORD: ${DB_ADMIN_PASSWORD:-root123456}
+      MYSQL_DATABASE: nl2sql_demo
+      TZ: Asia/Shanghai
+    ports:
+      - "3306:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - ./data/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-uroot", "-p${DB_ADMIN_PASSWORD:-root123456}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  app:
+    build: .
+    container_name: nl2sql-agent
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      DB_HOST: mysql
+      DB_PORT: 3306
+      DB_USER: nl2sql_readonly
+      DB_PASSWORD: nl2sql_readonly_pwd
+      DB_NAME: nl2sql_demo
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://ark.cn-beijing.volces.com/api/v3}
+      LLM_MODEL: ${LLM_MODEL:-deepseek-v3}
+    ports:
+      - "8000:8000"
+
+volumes:
+  mysql_data:
