@@ -33,6 +33,20 @@
     border-radius: 999px; padding: 3px 12px; font-size: 12px; }
   .badge.ok { background: rgba(22,163,74,.9); border-color: transparent; }
   .badge.err { background: rgba(220,38,38,.9); border-color: transparent; }
+  .authbar { margin-top: 12px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .authbar input {
+    background: rgba(255,255,255,.14); border: 1px solid rgba(255,255,255,.3);
+    color: #fff; border-radius: 8px; padding: 6px 10px; font-size: 13px;
+    font-family: inherit; outline: none; width: 120px;
+  }
+  .authbar input::placeholder { color: rgba(255,255,255,.6); }
+  .authbar input:focus { border-color: #fff; background: rgba(255,255,255,.22); }
+  .authbar button {
+    background: rgba(255,255,255,.9); color: var(--primary); border: none;
+    border-radius: 8px; padding: 6px 14px; font-size: 13px; font-weight: 600; cursor: pointer;
+  }
+  .authbar button:hover { background: #fff; }
+  .authbar .hint { font-size: 12px; color: rgba(255,255,255,.8); }
   .main { max-width: 860px; margin: 0 auto; padding: 28px 20px 60px; }
   .query-box {
     background: var(--card); border: 1px solid var(--border); border-radius: 14px;
@@ -94,6 +108,13 @@
       <span class="badge" id="badge-service">服务状态检查中…</span>
       <span class="badge" id="badge-db">数据库 —</span>
       <span class="badge" id="badge-llm">LLM —</span>
+      <span class="badge" id="badge-cache">缓存 —</span>
+    </div>
+    <div class="authbar" id="authbar">
+      <input id="auth-user" placeholder="用户名" value="admin" autocomplete="username">
+      <input id="auth-pass" type="password" placeholder="密码" autocomplete="current-password">
+      <button id="btn-login">登录</button>
+      <span class="hint" id="auth-hint"></span>
     </div>
   </div>
 
@@ -122,6 +143,51 @@
 const $ = (id) => document.getElementById(id);
 const textarea = $("q"), btn = $("go"), status = $("status"), resultBox = $("result");
 
+// ---------- 登录态（token 存 sessionStorage，关闭标签页即失效）----------
+const TOKEN_KEY = "nl2sql_token";
+let authEnabled = false;
+
+const getToken = () => sessionStorage.getItem(TOKEN_KEY) || "";
+function setToken(t) {
+  if (t) sessionStorage.setItem(TOKEN_KEY, t);
+  else sessionStorage.removeItem(TOKEN_KEY);
+  renderAuthBar();
+}
+
+function renderAuthBar() {
+  const logged = !!getToken();
+  $("authbar").querySelectorAll("input, #btn-login").forEach(el => {
+    el.style.display = (authEnabled && logged) ? "none" : "";
+  });
+  $("auth-hint").textContent = !authEnabled
+    ? "服务端未启用鉴权"
+    : (logged ? "✅ 已登录（token 有效期 1 天）" : "请先登录后再查询");
+}
+
+async function login() {
+  const username = $("auth-user").value.trim();
+  const password = $("auth-pass").value;
+  if (!username || !password) { $("auth-hint").textContent = "请输入用户名和密码"; return; }
+  $("auth-hint").textContent = "登录中…";
+  try {
+    const r = await fetch("/api/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, password }),
+    });
+    const d = await r.json();
+    if (r.ok && d.token) {
+      setToken(d.token);
+      $("auth-pass").value = "";
+      status.textContent = "";
+    } else {
+      $("auth-hint").textContent = "❌ " + (typeof d.detail === "string" ? d.detail : "登录失败");
+    }
+  } catch (e) {
+    $("auth-hint").textContent = "❌ 网络错误: " + e;
+  }
+}
+
 // 示例问题点击填充
 document.querySelectorAll(".chip").forEach(chip => {
   chip.addEventListener("click", () => { textarea.value = chip.textContent; });
@@ -140,6 +206,11 @@ async function loadHealth() {
     $("badge-llm").textContent = d.llm_configured ? "LLM 已配置" : "LLM 未配置";
     $("badge-llm").classList.toggle("ok", d.llm_configured);
     $("badge-llm").classList.toggle("err", !d.llm_configured);
+    $("badge-cache").textContent = d.redis_connected ? "缓存已连接" : "缓存未启用";
+    $("badge-cache").classList.toggle("ok", !!d.redis_connected);
+
+    authEnabled = !!d.auth_enabled;
+    renderAuthBar();
   } catch (e) {
     $("badge-service").textContent = "服务异常";
     $("badge-service").classList.add("err");
@@ -185,19 +256,30 @@ function render(d) {
 async function query() {
   const question = textarea.value.trim();
   if (!question) { status.textContent = "请输入问题"; return; }
+  if (authEnabled && !getToken()) {
+    status.textContent = "请先在上方登录后再查询";
+    return;
+  }
   btn.disabled = true;
   status.className = "status loading";
-  status.innerHTML = '<span class="spinner"></span>Agent 正在检索 Schema、生成 SQL 并执行…（约 30-60s）';
+  status.innerHTML = '<span class="spinner"></span>Agent 正在检索 Schema、生成 SQL 并执行…（约 10-30s）';
   resultBox.innerHTML = "";
 
   try {
+    const headers = { "Content-Type": "application/json" };
+    if (getToken()) headers["Authorization"] = "Bearer " + getToken();
+
     const resp = await fetch("/api/query", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: headers,
       body: JSON.stringify({ question: question, debug: true }),
     });
     const data = await resp.json();
-    if (!resp.ok) {
+    if (resp.status === 401) {
+      setToken("");
+      resultBox.innerHTML = '<div class="card error"><h3>🔒 未授权</h3><div class="answer">' +
+        esc(typeof data.detail === "string" ? data.detail : "请重新登录") + '</div></div>';
+    } else if (!resp.ok) {
       const detail = typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail);
       resultBox.innerHTML = '<div class="card error"><h3>❌ 查询失败</h3><div class="answer">' + esc(detail) + '</div></div>';
     } else {
@@ -214,6 +296,8 @@ async function query() {
 }
 
 btn.addEventListener("click", query);
+$("btn-login").addEventListener("click", login);
+$("auth-pass").addEventListener("keydown", (e) => { if (e.key === "Enter") login(); });
 textarea.addEventListener("keydown", (e) => { if ((e.ctrlKey || e.metaKey) && e.key === "Enter") query(); });
 loadHealth();
 </script>

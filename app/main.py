@@ -1,7 +1,8 @@
 """FastAPI 入口：数据分析助手 Agent 服务。
 
 接口：
-- POST /api/query       自然语言查数（Agent 全流程，带语义缓存）
+- POST /api/login       登录换取 JWT
+- POST /api/query       自然语言查数（需 Bearer token，带语义缓存）
 - GET  /api/schema      数据库 Schema 概览
 - GET  /api/cache/stats 缓存命中统计
 - GET  /health          健康检查
@@ -9,12 +10,19 @@
 """
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.responses import FileResponse
 
-from app import agent, cache, schema_retriever, sql_tools
+from app import agent, auth, cache, schema_retriever, sql_tools
 from app.config import settings
-from app.schemas import HealthResponse, QueryRequest, QueryResponse, SchemaResponse
+from app.schemas import (
+    HealthResponse,
+    LoginRequest,
+    LoginResponse,
+    QueryRequest,
+    QueryResponse,
+    SchemaResponse,
+)
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -49,11 +57,33 @@ def health() -> HealthResponse:
         status="ok" if db_ok else "degraded",
         db_connected=db_ok,
         llm_configured=bool(settings.llm_api_key),
+        redis_connected=cache.stats()["redis_available"],
+        auth_enabled=auth.auth_enabled(),
+    )
+
+
+@app.post("/api/login", response_model=LoginResponse, tags=["auth"])
+def login(req: LoginRequest) -> LoginResponse:
+    """用配置里的固定账号换取 JWT（demo 用，生产应查用户表 + 密码哈希）。"""
+    if not auth.auth_enabled():
+        raise HTTPException(
+            status_code=503,
+            detail="服务端未启用鉴权（未配置 AUTH_PASS），/api/query 当前可匿名调用。",
+        )
+    if not auth.verify_credentials(req.username, req.password):
+        # 不区分「用户不存在」和「密码错误」，避免账号枚举
+        raise HTTPException(status_code=401, detail="用户名或密码错误")
+
+    token, expires_at = auth.create_token(req.username)
+    return LoginResponse(
+        token=token,
+        expires_in=settings.jwt_expire_seconds,
+        expires_at=expires_at,
     )
 
 
 @app.post("/api/query", response_model=QueryResponse, tags=["query"])
-def query(req: QueryRequest) -> QueryResponse:
+def query(req: QueryRequest, user: dict = Depends(auth.require_user)) -> QueryResponse:
     if not settings.llm_api_key:
         raise HTTPException(
             status_code=500,

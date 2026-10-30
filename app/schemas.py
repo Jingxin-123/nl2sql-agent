@@ -25,6 +25,20 @@ class HealthResponse(BaseModel):
     status: str
     db_connected: bool
     llm_configured: bool
+    redis_connected: bool = False
+    auth_enabled: bool = False
+
+
+class LoginRequest(BaseModel):
+    username: str = Field(..., min_length=1, max_length=64)
+    password: str = Field(..., min_length=1, max_length=128)
+
+
+class LoginResponse(BaseModel):
+    token: str
+    token_type: str = "bearer"
+    expires_in: int
+    expires_at: int
 
 
 class SchemaResponse(BaseModel):

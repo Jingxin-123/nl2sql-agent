@@ -29,6 +29,12 @@ class Settings(BaseSettings):
     redis_url: str = "redis://127.0.0.1:6379/0"
     cache_ttl: int = 3600
 
+    # 鉴权（AUTH_PASS 为空则关闭鉴权，方便本地开发）
+    jwt_secret: str = ""
+    jwt_expire_seconds: int = 86400  # 1 天
+    auth_user: str = "admin"
+    auth_pass: str = ""
+
     model_config = SettingsConfigDict(
         env_file=".env", env_file_encoding="utf-8", extra="ignore"
     )
