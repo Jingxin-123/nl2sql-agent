@@ -1,14 +1,16 @@
-"""消融评估：A / C / D 三版对比。
+"""消融评估：A / C / D / P 四版对比。
 
 - A：裸 Prompt，直接问 LLM 生成 SQL（基线）
 - C：A + Schema 检索（把相关表 DDL 喂给 LLM）
 - D：C + 完整 Agent（工具编排 + 安全校验 + 错误自恢复）
+- P：D + 显式计划（先产出可校验的检索计划，再进工具循环写 SQL）
 
 指标（口径已修正）：
 - 可执行率：生成 SQL 能跑通的比例
 - 准确率(EX)：结果集与 gold **逐值一致**的比例（顺序无关、数值带容差）
 - 旧口径对照：仅比对行数的旧判定，保留下来用于量化口径偏差
 - 行数对内容错：行数一致但值不同的条数，这是旧口径虚高的直接来源
+- 计划质量（仅 P）：计划合法率 + 平均执行步数
 
 为什么必须改口径：
 30 条测试集里 17 条 gold 只有 1 行，一条 `SELECT 1` 就能被判对，
@@ -17,6 +19,7 @@
 用法：
   python scripts/evaluate.py                 # 跑全部 30 条、三版
   python scripts/evaluate.py --mode D        # 只跑 D 版
+  python scripts/evaluate.py --mode P        # 只跑计划版（对比 D 的收益）
   python scripts/evaluate.py --limit 5       # 只跑前 5 条（快速冒烟）
   python scripts/evaluate.py --out r.json    # 指定报告路径
 """
@@ -73,14 +76,12 @@ def run_mode_c(question: str) -> tuple[dict | None, str | None, float]:
     return sql_tools.execute_sql(sql), sql, latency
 
 
-def run_mode_d(question: str) -> tuple[dict | None, str | None, float]:
-    """D：完整 Agent（含校验 + 错误自恢复）。
+def _agent_result(out: dict) -> tuple[dict | None, str | None, float]:
+    """把 agent.run 的返回值转成评估用的 (结果, SQL, 耗时)。
 
-    直接取 agent.run 回传的结构化结果，而不是从 steps 里反解 SQL：
-    steps 记录的是模型原始入参（可能没补 LIMIT），
-    真实执行用的是校验后的 SQL，两者行数可能不同。
+    直接取结构化结果，而不是从 steps 里反解 SQL：steps 记录的是模型原始入参
+    （可能没补 LIMIT），真实执行用的是校验后的 SQL，两者行数可能不同。
     """
-    out = agent.run(question)
     r = out.get("result")
     latency = out.get("latency_ms", 0)
     if not r:
@@ -98,7 +99,42 @@ def run_mode_d(question: str) -> tuple[dict | None, str | None, float]:
     )
 
 
-RUNNERS = {"A": run_mode_a, "C": run_mode_c, "D": run_mode_d}
+def run_mode_d(question: str) -> tuple[dict | None, str | None, float]:
+    """D：完整 Agent（含校验 + 错误自恢复）。
+
+    fast_path=False：线上对单表问题会走 single-shot 快速路径，
+    但消融要隔离「有没有 Agent 编排」这一个变量，D 组必须真的走编排。
+    use_planner=False：D 组固定为「无计划」的循环，计划是 P 组的变量。
+    """
+    return _agent_result(agent.run(question, fast_path=False, use_planner=False))
+
+
+# 计划质量统计：可执行率/准确率看不出「计划本身合不合理」，这几项能
+# queries / queries_failed 是 S4 加的：多步能力到底在帮忙还是在制造噪音，
+# 只能靠「探路查询跑了几次、其中几次失败」回答
+PLAN_STATS = {"planned": 0, "fallback": 0, "steps": [],
+              "queries": 0, "queries_failed": 0}
+
+
+def run_mode_p(question: str) -> tuple[dict | None, str | None, float]:
+    """P：D + 显式计划（先产出检索计划，按依赖执行，再进工具循环写 SQL）。
+
+    计划只覆盖「看什么 / 先摸清什么」，写 SQL 仍由模型看到 DDL 之后完成——所以
+    P 与 D 的差异只来自「结构上下文是不是按一份可审计的计划备好的」，不掺别的变量。
+    """
+    out = agent.run(question, fast_path=False, use_planner=True)
+    if out.get("planner"):
+        plan = out.get("plan") or {}
+        PLAN_STATS["planned"] += 1
+        PLAN_STATS["steps"].append(plan.get("executed", 0))
+        PLAN_STATS["queries"] += plan.get("queries", 0)
+        PLAN_STATS["queries_failed"] += plan.get("queries_failed", 0)
+    else:
+        PLAN_STATS["fallback"] += 1
+    return _agent_result(out)
+
+
+RUNNERS = {"A": run_mode_a, "C": run_mode_c, "D": run_mode_d, "P": run_mode_p}
 
 
 # ---------- 汇总 ----------
@@ -108,8 +144,11 @@ def _empty_bucket() -> dict:
         "total": 0,
         "executable": 0,
         "correct": 0,          # 新口径：exact + column_permuted
+        "loose_correct": 0,    # 宽松口径：再加「列多给/少给但取值全对」
         "exact": 0,
         "column_permuted": 0,
+        "column_superset": 0,
+        "column_subset": 0,
         "both_empty": 0,
         "rowcount_only": 0,
         "mismatch": 0,
@@ -127,11 +166,14 @@ def _finalize(bucket: dict) -> dict:
         "样本数": bucket["total"],
         "可执行率": round(bucket["executable"] / total * 100, 1),
         "准确率_EX": round(bucket["correct"] / total * 100, 1),
+        "准确率_EX_宽松": round(bucket["loose_correct"] / total * 100, 1),
         "准确率_旧口径_仅比行数": round(bucket["legacy_correct"] / total * 100, 1),
         "口径虚高_百分点": round((bucket["legacy_correct"] - bucket["correct"]) / total * 100, 1),
         "明细": {
             "完全一致": bucket["exact"],
             "列序不同内容一致": bucket["column_permuted"],
+            "多给列取值全对": bucket["column_superset"],
+            "少给列取值全对": bucket["column_subset"],
             "两边都空": bucket["both_empty"],
             "行数对但内容错": bucket["rowcount_only"],
             "行数或列数不同": bucket["mismatch"],
@@ -142,9 +184,35 @@ def _finalize(bucket: dict) -> dict:
     }
 
 
+def _payload(cases: list[dict], modes: list[str], buckets: dict, details: list[dict]) -> dict:
+    return {
+        "meta": {
+            "generated_at": datetime.now().isoformat(timespec="seconds"),
+            "model": settings.llm_model,
+            "case_count": len(cases),
+            "modes": modes,
+            "metric": "execution accuracy (row-set compare, order-insensitive, tol=1e-6)",
+        },
+        "modes": {m: _finalize(b) for m, b in buckets.items()},
+        "cases": details,
+    }
+
+
+def _save(path: Path, payload: dict) -> None:
+    """写报告。default=str 兜住 Decimal/datetime。
+
+    rows 里只要有一条带时间戳的记录，json.dumps 就会抛 TypeError，
+    整份报告写不出来——真实踩过，跑了一小时的数据全丢。
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2, default=str), encoding="utf-8"
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--mode", choices=["A", "C", "D"], default=None)
+    parser.add_argument("--mode", choices=["A", "C", "D", "P"], default=None)
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--out", default=None, help="报告路径，默认 evaluation_report.json")
     args = parser.parse_args()
@@ -160,6 +228,7 @@ def main() -> None:
     modes = ["A", "C", "D"] if not args.mode else [args.mode]
     buckets = {m: _empty_bucket() for m in modes}
     details: list[dict] = []
+    out_path = Path(args.out) if args.out else ROOT / "evaluation_report.json"
 
     for case in cases:
         gold = sql_tools.execute_sql(case["gold_sql"])
@@ -180,6 +249,7 @@ def main() -> None:
             # 可执行率只看 pred 自己跑没跑通；gold 失败属于测试集问题，不该计入
             bucket["executable"] += 0 if kind == "pred_failed" else 1
             bucket["correct"] += 1 if result_check.is_correct(cmp) else 0
+            bucket["loose_correct"] += 1 if result_check.is_correct_loose(cmp) else 0
             if kind in bucket:
                 bucket[kind] += 1
             # 旧口径：只要行数相等就算对（不看内容）
@@ -197,6 +267,10 @@ def main() -> None:
                 "pred_rows": (pred or {}).get("rows"),
             }
         details.append(case_rec)
+        # 增量落盘：全量一轮要一小时以上，中途崩溃或超时不该把已有结果全丢掉
+        _save(out_path, _payload(cases, modes, buckets, details))
+
+    out_path = Path(args.out) if args.out else ROOT / "evaluation_report.json"
 
     summary = {m: _finalize(b) for m, b in buckets.items()}
 
@@ -205,12 +279,25 @@ def main() -> None:
     print("=" * 64)
     for m, s in summary.items():
         print(f"  版本 {m}: 可执行 {s['可执行率']}% | 准确率(EX) {s['准确率_EX']}% "
+              f"| 宽松 EX {s['准确率_EX_宽松']}% "
               f"| 旧口径 {s['准确率_旧口径_仅比行数']}% "
               f"（虚高 {s['口径虚高_百分点']}pt）| 平均耗时 {s['平均耗时ms']:.0f}ms")
         d = s["明细"]
         print(f"         完全一致 {d['完全一致']} | 列序不同 {d['列序不同内容一致']} "
+              f"| 多给列 {d['多给列取值全对']} | 少给列 {d['少给列取值全对']} "
               f"| 行数对内容错 {d['行数对但内容错']} | 行/列不同 {d['行数或列数不同']} "
               f"| 执行失败 {d['执行失败']}")
+
+    # 计划质量：可执行率/准确率都看不出「计划本身合不合理」，单独报一行
+    if "P" in modes and (PLAN_STATS["planned"] or PLAN_STATS["fallback"]):
+        n = PLAN_STATS["planned"] + PLAN_STATS["fallback"]
+        rate = PLAN_STATS["planned"] / n * 100 if n else 0
+        steps = PLAN_STATS["steps"]
+        avg = sum(steps) / len(steps) if steps else 0
+        print(f"\n  计划质量（P）: 合法率 {rate:.1f}%（{PLAN_STATS['planned']}/{n}）"
+              f" | 回退 {PLAN_STATS['fallback']} 条 | 平均执行 {avg:.1f} 步"
+              f" | 探路查询 {PLAN_STATS['queries']} 次"
+              f"（失败 {PLAN_STATS['queries_failed']} 次）")
 
     print("\n  错误类型分布（所有版本合计）:")
     dist = Counter()
@@ -221,18 +308,7 @@ def main() -> None:
         print(f"    {kind}: {cnt}")
 
     out_path = Path(args.out) if args.out else ROOT / "evaluation_report.json"
-    payload = {
-        "meta": {
-            "generated_at": datetime.now().isoformat(timespec="seconds"),
-            "model": settings.llm_model,
-            "case_count": len(cases),
-            "modes": modes,
-            "metric": "execution accuracy (row-set compare, order-insensitive, tol=1e-6)",
-        },
-        "modes": summary,
-        "cases": details,
-    }
-    out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    _save(out_path, _payload(cases, modes, buckets, details))
     print(f"\n报告已保存: {out_path}")
 
 

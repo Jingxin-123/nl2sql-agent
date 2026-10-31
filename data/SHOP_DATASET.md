@@ -1,6 +1,7 @@
 # nl2sql_shop：真实电商数据集
 
-与 `nl2sql_demo`（自造 5 表小库）并存的另一套数据库，用于在真实规模、真实脏数据上验证 NL2SQL 能力。
+当前项目唯一使用的数据库。原先的 `nl2sql_demo`（自造 5 表小库）已停用，其建库脚本
+`data/init.sql` 与灌数脚本 `scripts/init_db.py` 仅作历史保留，不再执行。
 
 ## 数据来源
 
@@ -83,7 +84,9 @@ DB_NAME=nl2sql_shop
 
 重启服务即可。只读账号 `nl2sql_readonly` 已授权 `nl2sql_shop.*` 的 SELECT。
 
-注意：`metrics.yaml` 和 `tests/test_set.json` 是按 `nl2sql_demo` 的中文 schema 写的，切过来后指标口径与测试集需要另外适配，不能直接复用。
+注意：`metrics.yaml` 与本文件已按 nl2sql_shop 的 schema 重写；但 `tests/test_set.json`
+仍是旧库的 30 条题（含 gender / city / orders.product_id），在新库上 gold 有 8 条不可执行，
+需按下文「已知差异」重写后才能用于评估。
 
 ## 重新导入
 

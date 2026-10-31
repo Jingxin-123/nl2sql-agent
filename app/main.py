@@ -18,8 +18,10 @@ from fastapi.staticfiles import StaticFiles
 
 from app import agent, auth, cache, rewrite as rewrite_mod, schema_retriever, sql_tools
 from app import chart as chart_mod
+from app import semantics
 from app import session as session_mod
 from app.config import settings
+from app.semantics import QuerySpec
 from app.schemas import (
     HealthResponse,
     LoginRequest,
@@ -38,14 +40,38 @@ app = FastAPI(
 )
 
 
+# 页面本身不缓存：前端改动频繁，避免浏览器复用旧 HTML 导致"改了没生效"
+_NO_CACHE = {
+    "Cache-Control": "no-cache, no-store, must-revalidate",
+    "Pragma": "no-cache",
+    "Expires": "0",
+}
+
+
 @app.get("/", tags=["meta"], include_in_schema=False)
 def index():
-    """返回可视化查询界面。"""
-    return FileResponse(STATIC_DIR / "index.html")
+    """返回可视化查询界面。未登录时由页面自身跳转到 /login。"""
+    return FileResponse(STATIC_DIR / "index.html", headers=_NO_CACHE)
+
+
+@app.get("/login", tags=["meta"], include_in_schema=False)
+def login_page():
+    """独立的登录页。登录成功后写入 token 并跳回首页。"""
+    return FileResponse(STATIC_DIR / "login.html", headers=_NO_CACHE)
 
 
 # 静态资源（本地内置 ECharts，避免演示环境访问不了 CDN）
-app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+class _Static(StaticFiles):
+    """HTML 不缓存（改前端立刻生效），其他静态资源保持默认缓存。"""
+
+    async def get_response(self, path, scope):
+        resp = await super().get_response(path, scope)
+        if path.endswith(".html"):
+            resp.headers.update(_NO_CACHE)
+        return resp
+
+
+app.mount("/static", _Static(directory=STATIC_DIR), name="static")
 
 
 @app.get("/health", response_model=HealthResponse, tags=["meta"])
@@ -91,12 +117,25 @@ def login(req: LoginRequest) -> LoginResponse:
     )
 
 
+def _load_prev_spec(sid: str, is_first_turn: bool) -> QuerySpec | None:
+    """取上一轮的结构化表示。首轮、或存下来的内容不合法时返回 None（退回单轮语义）。"""
+    if is_first_turn:
+        return None
+    raw = session_mod.last_spec(sid)
+    if not raw:
+        return None
+    try:
+        return QuerySpec.model_validate(raw)
+    except Exception:
+        return None
+
+
 @app.post("/api/query", response_model=QueryResponse, tags=["query"])
 def query(req: QueryRequest, user: dict = Depends(auth.require_user)) -> QueryResponse:
     if not settings.llm_api_key:
         raise HTTPException(
             status_code=500,
-            detail="未配置 LLM_API_KEY，请在项目根目录 .env 中填写火山方舟/DeepSeek API Key 后重启服务。",
+            detail="未配置 LLM_API_KEY，请在项目根目录 .env 中填写火山方舟 API Key 后重启服务。",
         )
 
     # 0) 会话：沿用传入的 session_id，首次调用则新建
@@ -113,7 +152,13 @@ def query(req: QueryRequest, user: dict = Depends(auth.require_user)) -> QueryRe
     if is_first_turn:
         hit = cache.get(req.question)
         if hit:
-            session_mod.append_turn(sid, req.question, hit.get("answer", ""), hit.get("sql"))
+            # 缓存命中也要落 spec：否则下一轮追问拿不到「上一轮算了什么」，
+            # 只能退回从 SQL 文本反推。这里不调模型（allow_llm=False），零成本
+            cached_spec = semantics.parse(req.question, allow_llm=False)
+            session_mod.append_turn(
+                sid, req.question, hit.get("answer", ""), hit.get("sql"),
+                spec=cached_spec.model_dump(),
+            )
             return QueryResponse(
                 question=req.question,
                 answer=hit.get("answer", ""),
@@ -125,16 +170,46 @@ def query(req: QueryRequest, user: dict = Depends(auth.require_user)) -> QueryRe
                 tool_names=hit.get("tool_names", []),
                 # 命中缓存没有产生任何 LLM 调用，token 必须归零，
                 # 否则统计里会把首次调用的消耗重复计入
-                usage={"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+                usage={"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0,
+                       "cached_tokens": 0},
                 latency_ms=0,
                 cached=True,
                 session_id=sid,
                 rewritten_question=resolved_question,
+                spec=cached_spec.model_dump(),
             )
 
-    # 3) miss：走完整 Agent 流程（带上历史，让工具调用理解语境）
+    # 2.5) 语义解析：把问题解析成结构化表示（指标 / 维度 / 过滤 / 时间 / Top-N）
+    # 多轮时先进上一轮的 spec 当基底再做合并——这是「只看英国的」能继承
+    # 上一轮指标的原因；只靠 rewrite 把问句写完整，条件仍然会丢
+    spec = semantics.resolve(resolved_question, _load_prev_spec(sid, is_first_turn))
+
+    # 什么都没听懂时反问，而不是硬猜一个指标然后给出一个像样的错数
+    if spec.needs_clarify:
+        session_mod.append_turn(sid, req.question, spec.needs_clarify,
+                                spec=spec.model_dump())
+        return QueryResponse(
+            question=req.question,
+            answer=spec.needs_clarify,
+            steps=[],
+            tool_names=[],
+            usage={"prompt_tokens": 0, "completion_tokens": 0,
+                   "total_tokens": 0, "cached_tokens": 0},
+            latency_ms=0,
+            cached=False,
+            session_id=sid,
+            rewritten_question=resolved_question,
+            spec=spec.model_dump(),
+            clarify=True,
+        )
+
+    # 3) miss：走完整流程（debug 要完整工具链路，因此强制走 Agent 循环）
+    # 上一轮执行过的 SQL 交给生成环节做增量基底。只传 SQL，不传结果值：
+    # 多轮要继承的是「怎么查的」，而不是「查出了什么」。
+    prev_sql = session_mod.last_sql(sid)
     try:
-        result = agent.run(resolved_question, history=history)
+        result = agent.run(resolved_question, history=history, debug=req.debug,
+                           prev_sql=prev_sql, spec=spec)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Agent 执行异常: {e}")
 
@@ -163,11 +238,18 @@ def query(req: QueryRequest, user: dict = Depends(auth.require_user)) -> QueryRe
         cached=False,
         session_id=sid,
         rewritten_question=resolved_question,
+        spec=spec.model_dump(),
     )
 
-    # 4) 记录本轮对话，供下一轮指代消解使用
-    session_mod.append_turn(sid, req.question, resp.answer, resp.sql,
-                            rewritten=resolved_question if not is_first_turn else None)
+    # 4) 记录本轮对话，供下一轮指代消解 + 增量改写使用
+    # sql 只在真正执行成功时记录：失败轮次若也存下来，下一轮会拿一条跑不通的
+    # SQL 当基底做增量，错误会一路累积（exec_result 只有成功时才非空）
+    # spec 无论成败都记：失败轮次的结构（想算哪个指标、按什么维度）对下一轮
+    # 仍然有效，丢掉它反而会让下一轮重新从零猜
+    session_mod.append_turn(sid, req.question, resp.answer,
+                            resp.sql if exec_result else None,
+                            rewritten=resolved_question if not is_first_turn else None,
+                            spec=spec.model_dump())
 
     # 5) 只缓存成功回答：空回答、被截断（未走完流程）都不写缓存
     if is_first_turn and resp.answer and not result.get("truncated"):

@@ -1,20 +1,20 @@
 # 数据分析助手 Agent - Docker Compose 一键部署
 # 用法：cp .env.example .env && 填好 LLM_API_KEY / DB_ADMIN_PASSWORD / AUTH_PASS && docker compose up -d
-# 说明：首次启动会自动执行 data/init.sql 建库建表；测试数据请另行运行
-#       docker compose exec app python scripts/init_db.py 灌入
+# 说明：首次启动会自动执行 data/init_shop.sql 建库建表（只建表，不含数据）；
+#       数据集请另行运行 docker compose exec app python scripts/import_online_retail.py 灌入
 services:
   mysql:
     image: mysql:8.0
     container_name: nl2sql-mysql
     environment:
       MYSQL_ROOT_PASSWORD: ${DB_ADMIN_PASSWORD:-root123456}
-      MYSQL_DATABASE: nl2sql_demo
+      MYSQL_DATABASE: nl2sql_shop
       TZ: Asia/Shanghai
     ports:
       - "3306:3306"
     volumes:
       - mysql_data:/var/lib/mysql
-      - ./data/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      - ./data/init_shop.sql:/docker-entrypoint-initdb.d/init_shop.sql:ro
     healthcheck:
       test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-uroot", "-p${DB_ADMIN_PASSWORD:-root123456}"]
       interval: 5s
@@ -49,10 +49,10 @@ services:
       DB_PORT: 3306
       DB_USER: nl2sql_readonly
       DB_PASSWORD: ${DB_PASSWORD:-nl2sql_readonly_pwd}
-      DB_NAME: nl2sql_demo
+      DB_NAME: nl2sql_shop
       LLM_API_KEY: ${LLM_API_KEY:-}
       LLM_BASE_URL: ${LLM_BASE_URL:-https://ark.cn-beijing.volces.com/api/v3}
-      LLM_MODEL: ${LLM_MODEL:-deepseek-v3}
+      LLM_MODEL: ${LLM_MODEL:-doubao-seed-evolving}
       REDIS_URL: redis://redis:6379/0
       CACHE_TTL: ${CACHE_TTL:-3600}
       # 鉴权：AUTH_PASS 留空则关闭鉴权（接口裸奔，仅限内网调试）

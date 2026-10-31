@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>登录 · 数据分析助手</title>
+<style>
+  :root {
+    --brand: #4d6bfe;
+    --brand-hover: #3d5af0;
+    --bg: #ffffff;
+    --text: #1f2329;
+    --muted: #8a919f;
+    --border: #e3e6eb;
+    --field: #f7f8fa;
+    --danger: #d93026;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+    color: var(--text);
+    background: var(--bg);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+  }
+  .wrap { width: 100%; max-width: 360px; }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 34px;
+  }
+  .mark {
+    width: 34px; height: 34px;
+    border-radius: 9px;
+    background: var(--brand);
+    display: flex; align-items: center; justify-content: center;
+  }
+  .mark svg { display: block; }
+  .brand-name { font-size: 15px; font-weight: 500; letter-spacing: .2px; }
+  h1 { font-size: 26px; font-weight: 600; margin: 0 0 8px; letter-spacing: -.2px; }
+  .sub { font-size: 13px; color: var(--muted); margin: 0 0 26px; line-height: 1.6; }
+  label { display: block; font-size: 12px; color: var(--muted); margin: 0 0 7px; }
+  input {
+    width: 100%;
+    height: 44px;
+    padding: 0 14px;
+    font-size: 14px;
+    font-family: inherit;
+    color: var(--text);
+    background: var(--field);
+    border: 1px solid transparent;
+    border-radius: 10px;
+    outline: none;
+    transition: border-color .15s, background .15s;
+  }
+  input:focus { background: #fff; border-color: var(--brand); }
+  .field { margin-bottom: 16px; }
+  .err {
+    min-height: 18px;
+    font-size: 12px;
+    color: var(--danger);
+    margin: 0 0 10px;
+    line-height: 1.5;
+  }
+  button {
+    width: 100%;
+    height: 44px;
+    font-size: 14px;
+    font-family: inherit;
+    font-weight: 500;
+    color: #fff;
+    background: var(--brand);
+    border: 0;
+    border-radius: 10px;
+    cursor: pointer;
+    transition: background .15s;
+  }
+  button:hover { background: var(--brand-hover); }
+  button:disabled { opacity: .55; cursor: default; }
+  .foot {
+    margin: 28px 0 0;
+    font-size: 12px;
+    color: var(--muted);
+    text-align: center;
+    line-height: 1.7;
+  }
+  .foot a { color: var(--brand); text-decoration: none; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="brand">
+    <div class="mark">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round">
+        <path d="M4 19V9"/><path d="M10 19V5"/><path d="M16 19v-7"/><path d="M22 19V3"/>
+      </svg>
+    </div>
+    <div class="brand-name">数据分析助手</div>
+  </div>
+
+  <h1>登录</h1>
+  <p class="sub">用自然语言查询 MySQL 数据库，自动生成 SQL 并返回图表。</p>
+
+  <form id="form" autocomplete="on">
+    <div class="field">
+      <label for="username">用户名</label>
+      <input id="username" name="username" value="admin" autocomplete="username" spellcheck="false">
+    </div>
+    <div class="field">
+      <label for="password">密码</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" placeholder="请输入密码">
+    </div>
+    <div class="err" id="err"></div>
+    <button type="submit" id="submit">登录</button>
+  </form>
+
+  <p class="foot">登录状态保留 1 天，过期后需重新登录。<br>账号由部署方在 <code>.env</code> 中配置。</p>
+</div>
+
+<script>
+const TOKEN_KEY = "nl2sql_token";
+const EXP_KEY = "nl2sql_token_exp";
+const $ = (id) => document.getElementById(id);
+const errEl = $("err");
+const btn = $("submit");
+
+function go() {
+  const next = new URLSearchParams(location.search).get("next");
+  location.replace(next && next.startsWith("/") ? next : "/");
+}
+
+(function guard() {
+  const token = localStorage.getItem(TOKEN_KEY);
+  const exp = Number(localStorage.getItem(EXP_KEY) || 0);
+  if (token && (!exp || Date.now() < exp)) go();
+})();
+
+$("form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  errEl.textContent = "";
+  const username = $("username").value.trim();
+  const password = $("password").value;
+
+  if (!username || !password) {
+    errEl.textContent = "请输入用户名和密码";
+    return;
+  }
+
+  btn.disabled = true;
+  btn.textContent = "登录中…";
+  try {
+    const r = await fetch("/api/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, password }),
+    });
+
+    if (r.status === 503) {
+      errEl.textContent = "服务端未启用鉴权，正在直接进入…";
+      setTimeout(go, 600);
+      return;
+    }
+
+    const d = await r.json().catch(() => ({}));
+    if (r.ok && d.token) {
+      localStorage.setItem(TOKEN_KEY, d.token);
+      const ttl = Number(d.expires_in || 86400) * 1000;
+      localStorage.setItem(EXP_KEY, String(Date.now() + ttl));
+      go();
+      return;
+    }
+
+    errEl.textContent = typeof d.detail === "string" ? d.detail : "登录失败，请检查账号密码";
+  } catch (err) {
+    errEl.textContent = "网络错误，请确认服务已启动";
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "登录";
+  }
+});
+</script>
+</body>
+</html>

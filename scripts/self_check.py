@@ -90,7 +90,7 @@ check("列名模糊匹配", "amount" in cands, f"cands={cands}")
 print("== 4. repair 修复提示 ==")
 from app import repair  # noqa: E402
 
-hint = repair._build_fuzzy_hint("TABLE_NOT_FOUND", "Table 'nl2sql_demo.user_info' doesn't exist")
+hint = repair._build_fuzzy_hint("TABLE_NOT_FOUND", "Table 'nl2sql_shop.user_info' doesn't exist")
 check("表不存在修复提示", "user" in hint, f"hint={hint}")
 
 hint = repair._build_fuzzy_hint("COLUMN_NOT_FOUND", "Unknown column 'sale_amount'")

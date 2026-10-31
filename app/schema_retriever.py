@@ -253,8 +253,157 @@ def score_table(
     return score
 
 
-def search_schema(question: str, top_n: int = 3) -> str:
-    """检索与问题相关的表 DDL + 指标口径 + 历史 SQL，拼成上下文文本。"""
+def relevant_metrics(question: str) -> dict[str, dict]:
+    """按问题筛出真正相关的指标口径。
+
+    此前 6 个指标全量注入（532 字符），问「一共有多少个用户」也要带上
+    复购率、客单价、上月——这些口径既用不上，又会把模型往「是不是该算
+    个指标」的方向带偏。口径是硬约束，只该在问题真的提到时才出现。
+    """
+    metrics = load_metrics().get("metrics") or {}
+    q = question.lower()
+    hit: dict[str, dict] = {}
+    for name, meta in metrics.items():
+        words = [name, *(meta.get("synonyms") or [])]
+        # 指标名常写成「客单价 ARPU」，按空白/分隔符拆开才能被子串命中
+        pieces = [p for w in words for p in re.split(r"[\s/、，,]+", w) if p]
+        if any(p.lower() in q for p in pieces):
+            hit[name] = meta
+    return hit
+
+
+def _metric_line(name: str, meta: dict) -> str:
+    """一条指标压成一行：业务定义 + 可执行口径，去掉独立缩进行。"""
+    definition = (meta.get("definition") or "").strip()
+    formula = (meta.get("formula") or "").strip()
+    if definition and formula:
+        return f"- {name}: {definition} ｜ {formula}"
+    return f"- {name}: {definition or formula}"
+
+
+def _join_lines(kb: dict, tables: set[str]) -> list[str]:
+    """只输出「两端都在本次选中表内」的 JOIN 条件。
+
+    此前把全库关系都拼进上下文，问「有多少个用户」也附带
+    order_item.product_id = product.id 这种用不上的连接。渲染成
+    `a.col = b.col` 而不是 `a.col -> b.id`，是模型直接能抄进 ON 的形式。
+    """
+    out: list[str] = []
+    for rel in kb.get("relations", []):
+        a, b = rel["table"], rel["ref_table"]
+        if a in tables and b in tables and a != b:
+            out.append(f"{a}.{rel['column']} = {b}.{rel['ref_column']}")
+    return sorted(set(out))
+
+
+def _relevant_tips(tips: list[str], tables: set[str]) -> list[str]:
+    """人工关系提示里，只留「有补充语义」且涉及选中表的那几条。
+
+    schema_tips 有两种内容：
+    - 「user.id 与 orders.user_id 关联」→ 和 JOIN 条件完全重复，删
+    - 「…（一个用户多笔订单）」→ 括号里的基数说明是代码推不出来的（影响
+      要不要 DISTINCT），值得留
+    """
+    kept: list[str] = []
+    for tip in tips:
+        mentioned = sorted(
+            t for t in tables if re.search(rf"(?<![A-Za-z0-9_]){re.escape(t)}\.", tip)
+        )
+        if len(mentioned) < 2:
+            continue
+        note = re.search(r"[（(](.+?)[)）]", tip)
+        if note:
+            kept.append(f"{note.group(1)}（{' / '.join(mentioned)}）")
+    return kept
+
+
+def relevant_history_sql(question: str, tokens: set[str] | None = None) -> list[dict]:
+    """历史 SQL 示例只取最相关的一条，全不相关就不给。
+
+    示例的作用是让模型看到本项目的写法习惯（别名、GROUP BY 粒度），
+    不是必须遵守的规格。两条全量注入时，多数问题与示例毫无交集，
+    等于用 278 字符换零信息。
+    """
+    items = load_metrics().get("history_sql") or []
+    if not items:
+        return []
+    toks = tokens if tokens is not None else set(_tokenize(question))
+    best: dict | None = None
+    best_score = 0
+    for item in items:
+        text = f"{item.get('question', '')} {item.get('sql', '')}".lower()
+        score = sum(1 for t in toks if t in text)
+        if score > best_score:
+            best, best_score = item, score
+    return [best] if best else []
+
+
+def _month_hint(question: str) -> str | None:
+    """问句要按月分组时补一行格式约定。
+
+    `%Y-%m` 原本只出现在「上月」指标的口径里，按需过滤指标后这类问句
+    就拿不到了。格式串虽是 MySQL 通用知识，但少一行就可能写出
+    `%Y%m` / `Y-m` 这类跑不通的写法，补一行的成本远低于一次失败重写。
+    """
+    if any(w in question for w in ("按月", "每月", "月度", "每个月", "各月")):
+        return "- 按月分组: DATE_FORMAT(<时间列>, '%Y-%m')"
+    return None
+
+
+def tables_in_sql(sql: str | None, known: set[str] | None = None) -> list[str]:
+    """从一条 SQL 里认出它用了哪些表（按出现顺序去重）。
+
+    多轮要拿上一轮的表做锚，而锚的来源就是上一轮那条 SQL——追问的字面里
+    基本不会有表名。只认真实表名：`o.status` 里的 o 是别名，被 known 过滤掉。
+    """
+    if not sql:
+        return []
+    known = known if known is not None else set(get_all_schema())
+    found: list[str] = []
+    for m in re.finditer(r"(?:\bFROM|\bJOIN)\s+`?([A-Za-z_]\w*)`?", sql, re.I):
+        found.append(m.group(1))
+    # 带表限定的列：orders.amount -> orders
+    for m in re.finditer(r"\b([A-Za-z_]\w*)\.([A-Za-z_]\w*)\b", sql):
+        found.append(m.group(1))
+    return [t for t in dict.fromkeys(found) if t in known]
+
+
+def _anchor_names(anchor_tables: list[str] | None, schema: dict) -> set[str]:
+    """剔除锚定表里当前库不存在的名字（上一轮 SQL 引用了已删除的表）。"""
+    return {t for t in (anchor_tables or ()) if t in schema}
+
+
+def _with_anchors(
+    related: list[tuple[str, list[dict]]],
+    anchor_tables: list[str] | None,
+    schema: dict,
+) -> list[tuple[str, list[dict]]]:
+    """把锚定表并到候选后面，不动原有的打分顺序。
+
+    排在前面的仍是问题直接命中、得分高的表；锚定表只保证「在场」，
+    不抢排序，也不参与 top_n 的截断。
+    """
+    anchors = [t for t in dict.fromkeys(anchor_tables or ()) if t in schema]
+    if not anchors:
+        return related
+    picked = [t for t, _ in related]
+    return related + [(t, schema[t]) for t in anchors if t not in picked]
+
+
+def search_schema(question: str, top_n: int = 3,
+                  anchor_tables: list[str] | None = None) -> str:
+    """检索与问题相关的表 DDL + 指标口径 + 表关系 + 历史 SQL，拼成上下文文本。
+
+    每一段都按问题过滤：只有被问到的口径、只给选中表之间的 JOIN、
+    只放最相关的一条示例。全量注入会让「有多少个用户」这种问题
+    也背上 1,143 字符的固定开销。
+
+    anchor_tables：上一轮 SQL 用过的表，无条件并入候选且不裁列。
+    追问（「只看英国的」「按月看」）的字面里没有表名，光靠打分一定选不到
+    上一轮那张表，上下文里没有它，模型就只能无视 prev_sql 另起炉灶——
+    实测带不带 prev_sql 产出的 SQL 完全相同，多轮等于没接。
+    默认 None 时行为与加参数前完全一致，单轮评估与 diag 脚本不受影响。
+    """
     schema = get_all_schema()
     tokens = set(_tokenize(question))
     syn_tables, syn_columns = synonym_targets(question)
@@ -266,40 +415,45 @@ def search_schema(question: str, top_n: int = 3) -> str:
     related = [(t, cols) for t, cols in ranked[:top_n] if _score(t, cols) > 0]
     if not related:
         related = ranked[: min(top_n, len(ranked))]  # 兜底：全库表太少时给前 N 张
+    related = _with_anchors(related, anchor_tables, schema)
 
     # 切片词 = 检索词 + 指标口径依赖的列。判分要准，切片宁多不少：
     # 少了 amount，「销售额」这条就只能拿一张没有金额列的表去写 SQL。
     slice_tokens = tokens | syn_tables | syn_columns
-    ddl = schema_kb.slice_ddl(get_schema_kb(), [t for t, _ in related], tokens=slice_tokens)
+    kb = get_schema_kb()
+    # 闭包补进来的桥接表也算「已选中」，否则它们与外层表的 JOIN 条件会被漏掉
+    selected = schema_kb.join_closure(kb, [t for t, _ in related])
+    ddl = schema_kb.slice_ddl(
+        kb, selected, tokens=slice_tokens, with_closure=False,
+        full_tables=_anchor_names(anchor_tables, schema),
+    )
 
     lines: list[str] = ["【相关表结构】", ddl, ""]
 
     metrics = load_metrics()
-    if metrics.get("metrics"):
-        lines.append("【指标口径（业务定义，生成 SQL 时必须遵守）】")
-        for name, meta in metrics["metrics"].items():
-            lines.append(f"- {name}: {meta.get('definition', '')}")
-            if meta.get("formula"):
-                lines.append(f"  口径 SQL: {meta['formula']}")
+    picked = relevant_metrics(question)
+    month_hint = _month_hint(question)
+    if picked or month_hint:
+        lines.append("【指标口径（必须遵守）】")
+        lines.extend(_metric_line(n, m) for n, m in picked.items())
+        if month_hint:
+            lines.append(month_hint)
         lines.append("")
 
-    if metrics.get("schema_tips"):
-        lines.append("【表关系提示】")
-        lines.extend(f"- {tip}" for tip in metrics["schema_tips"])
+    join_lines = _join_lines(kb, set(selected))
+    tips = _relevant_tips(metrics.get("schema_tips") or [], set(selected))
+    if join_lines or tips:
+        lines.append("【表关系】")
+        lines.extend(f"- {x}" for x in join_lines)
+        lines.extend(f"- {x}" for x in tips)
         lines.append("")
 
-    if metrics.get("history_sql"):
-        lines.append("【历史 SQL 示例（风格参考）】")
-        for item in metrics["history_sql"]:
-            lines.append(f"- 问题: {item['question']}\n  SQL: {item['sql']}")
-        lines.append("")
+    examples = relevant_history_sql(question, tokens)
+    if examples:
+        lines.append("【历史 SQL 示例】")
+        lines.extend(f"- {item['question']}: {item['sql']}" for item in examples)
 
-    relations = infer_relations(schema)
-    if relations:
-        lines.append("【自动推断的 JOIN 关系】")
-        lines.extend(f"- {rel}" for rel in relations)
-
-    return "\n".join(lines)
+    return "\n".join(lines).rstrip()
 
 
 def fuzzy_match_table(name: str, threshold: float = 0.6) -> list[str]:

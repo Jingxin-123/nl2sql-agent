@@ -1,56 +1,151 @@
 # ============ 语义层：核心指标口径 ============
-# 只维护核心 5-8 个指标；生成 SQL 时必须遵守这些口径
+# 目标库：nl2sql_shop（UCI Online Retail II 真实交易数据，2009-12-01 ~ 2011-12-09）
+#
+# 写错口径的根源全在下面四个事实里，改这个文件前先读懂它们：
+#
+# 1. orders 只收有效交易，status 恒为 'paid'。退款和取消单在独立的 refund 表。
+#    所以「退款」绝不能写成 orders.status='refunded'——那个值在新库里一条都没有，
+#    写出来就是永久返回空集。
+# 2. 销售额看 orders.amount，销量看 order_item.quantity。中文里这两个词只差
+#    一个字，模型极易混用，所以拆成两个指标，各自写明单位和所在表。
+# 3. 退款单号与订单号是两套独立号段：原始 22,951 条退款行中 0 条能对上有效订单。
+#    退款只能走 user_id / product_id 维度，JOIN orders 恒为空。
+# 4. 数据截止 2011-12-09，没有「上月 / 本月」这种相对当前日期的指标。
+#    时间条件一律用数据里真实存在的固定年月。否则 gold 返回空集，
+#    而空集会被评估判为「两边都空」算对，准确率凭空虚高。
+
 metrics:
   销售额:
-    definition: orders.amount 求和（status='paid' 的订单，排除退款）
-    formula: SUM(orders.amount) WHERE orders.status = 'paid'
-    synonyms: [sales, revenue, 营收, 成交额, gmv]
+    definition: orders.amount 求和；orders 只含有效交易，退款不计入，须单独查 refund
+    formula: "SUM(orders.amount) WHERE orders.status = 'paid'"
+    synonyms: [sales, revenue, 营收, 成交额, gmv, 消费金额, 销售金额]
   下单量:
-    definition: orders 表的订单总数
-    formula: COUNT(orders.id)
-    synonyms: [orders, 订单数, 单量, order count]
+    definition: orders 表的订单数，一行订单对应一个 invoice_no
+    formula: "COUNT(orders.id)"
+    synonyms: [订单数, 单量, 订单量, order count]
+  销量:
+    definition: order_item.quantity 求和，单位是「件」，与销售额是两个概念，不可混用
+    formula: "SUM(order_item.quantity)"
+    synonyms: [销售量, 件数, 卖了多少件, units sold]
+  客单价:
+    definition: 销售额 / 订单数，即每单平均金额；不是每个用户的平均消费
+    formula: "SUM(orders.amount) / COUNT(orders.id)"
+    synonyms: [每单均价, 平均订单金额, aov]
+  人均消费 ARPU:
+    definition: 销售额 / 有下单记录的用户数，即每个用户平均花多少钱
+    formula: "SUM(orders.amount) / COUNT(DISTINCT orders.user_id)"
+    synonyms: [arpu, 人均消费, 用户平均消费]
   复购率:
-    definition: 购买次数>=2 的用户数 / 总购买用户数
-    formula: "COUNT(DISTINCT CASE WHEN 下单次数>=2 THEN user_id END) / COUNT(DISTINCT user_id)"
-    synonyms: [repurchase, 回购, 复购]
-  上月:
-    definition: 当前月的上一个自然月
-    formula: "DATE_FORMAT(DATE_SUB(CURDATE(), INTERVAL 1 MONTH), '%Y-%m')"
-    synonyms: [last month, 上个月]
-  客单价 ARPU:
-    definition: 总销售额 / 总购买用户数
-    formula: SUM(amount) / COUNT(DISTINCT user_id)
-    synonyms: [arpu, 人均消费, 客单价]
-  退款:
-    definition: orders.status = 'refunded' 的订单
-    formula: orders.status = 'refunded'
-    synonyms: [refund, 退货, 退款]
+    definition: orders 表中下单次数>=2 的用户数 / 总下单用户数
+    formula: "COUNT(DISTINCT CASE WHEN 下单次数>=2 THEN orders.user_id END) / COUNT(DISTINCT orders.user_id)"
+    synonyms: [repurchase, 回购率, 重复购买率]
+  退款金额:
+    definition: refund 表的退款金额合计（真实取消单/退货行）；refund 与 orders 无单号交集
+    formula: "SUM(refund.amount)"
+    synonyms: [退款, 退货, 退款额, refund]
+
+# ============ 维度定义（语义层）：决定「按什么分组」 ============
+# 和指标分开写的理由：指标回答「算什么」，维度回答「按什么切」。
+# 之前库里只有指标词表，维度完全靠模型读列名自己猜，于是同一句「各城市销售额」
+# 有时按 user.country 分组，有时被当成过滤条件——两种 SQL 都跑得通，但答案不同。
+#
+# column 必须写成「表.列」，语义层要靠它把维度映射到表，进而保证该表被检索到。
+# grain 只对时间类维度有意义；synonyms 参与问题里的子串匹配（长词优先）。
+dimensions:
+  类目:
+    column: category.name
+    table: category
+    synonyms: [品类, 类别, 分类, 类目名称, 各品类]
+  商品:
+    column: product.name
+    table: product
+    synonyms: [产品, 商品名称, 货品, 各商品]
+  用户:
+    column: user.id
+    table: user
+    synonyms: [客户, 买家, 会员]
+  国家:
+    column: user.country
+    table: user
+    synonyms: [国家, 地区, 城市, 区域, 各国]
+  月份:
+    column: orders.order_time
+    table: orders
+    grain: month
+    synonyms: [月, 每月, 按月, 月度, 逐月, 各月]
+  支付方式:
+    column: payment.method
+    table: payment
+    synonyms: [付款方式, 支付渠道]
+  物流状态:
+    column: logistics.status
+    table: logistics
+    synonyms: [配送状态, 发货状态]
+  评分:
+    column: review.rating
+    table: review
+    synonyms: [星级, 打分]
+  供应商:
+    column: supplier.name
+    table: supplier
+    synonyms: [供货商]
 
 # ============ 表关系提示（人为维护的 join 指引） ============
+# 只有「括号里的补充说明」会被拼进 prompt，且要求提示里出现的表本次都被选中。
+# 括号外那句话是给人看的，代码推得出来的关联不用重复写。
 schema_tips:
-  - user.id 与 orders.user_id 关联（一个用户多笔订单）
-  - product.id 与 orders.product_id / order_item.product_id 关联
-  - category.id 与 product.category_id 关联
-  - order_item.order_id 与 orders.id 关联
+  - user.id 与 orders.user_id 关联（一个用户多笔订单，算人数必须 DISTINCT）
+  - orders.id 与 order_item.order_id 关联（一单多行明细，件数与商品维度都必须经 order_item）
+  - product.id 与 order_item.product_id 关联（orders 没有 product_id，商品维度只能从 order_item 进）
+  - category.id 与 product.category_id 关联（一个类目多个商品）
+  - refund.invoice_no 与 orders.invoice_no 无交集（两套独立单号，禁止 JOIN orders）
+  - refund.user_id 与 user.id、refund.product_id 与 product.id 关联（退款只能按用户/商品维度统计）
 
-# ============ 历史 SQL 示例（风格参考，防列名幻觉） ============
+# ============ 历史 SQL 示例（Q -> SQL 示例对，注入上下文当风格参考） ============
+# 三条硬约束，改这里必须同时满足：
+# 1. SQL 必须遵守上面的指标口径，否则示例和口径互相矛盾，模型看到的是两套指令
+# 2. 题面不得与 tests/test_set.json 任何题面重合或近似重合，否则示例直接变成答案，
+#    评估数字就是抄来的（tests/test_examples.py 会拦住这类改动）
+# 3. SQL 里的表和列必须在新库真实存在（tests/test_examples.py 会实际执行一次）
 history_sql:
-  - question: 上月销售额
-    sql: "SELECT SUM(amount) AS total_sales FROM orders WHERE DATE_FORMAT(order_time, '%Y-%m') = DATE_FORMAT(DATE_SUB(CURDATE(), INTERVAL 1 MONTH), '%Y-%m') AND status = 'paid'"
-  - question: 每个类目的销售额
-    sql: "SELECT c.name, SUM(o.amount) AS sales FROM category c JOIN product p ON p.category_id = c.id JOIN orders o ON o.product_id = p.id GROUP BY c.id, c.name ORDER BY sales DESC"
+  # 演示三表串联：类目 <- 商品 <- 明细。销售额走 amount，销量走 quantity，这里用 quantity
+  - question: 每个类目下订单明细的件数合计
+    sql: "SELECT c.name, SUM(oi.quantity) AS qty FROM category c JOIN product p ON p.category_id = c.id JOIN order_item oi ON oi.product_id = p.id GROUP BY c.id, c.name ORDER BY qty DESC"
+  # 演示退款表怎么用：从 refund 直接关联 user，不碰 orders
+  - question: 按国家统计退款金额
+    sql: "SELECT u.country, SUM(r.amount) AS refund_amount FROM refund r JOIN `user` u ON u.id = r.user_id GROUP BY u.country ORDER BY refund_amount DESC"
 
 # ============ 列同义词（字段不存在时的定向修复映射） ============
+# 只在报 Unknown column 时用作替换依据，不会影响正常生成的 SQL。
+# 「城市 -> country」是降级映射：新库最细只到国家，没有城市列。
+# 原文件里的 sex -> gender 已删除——新库没有 gender，映射过去只会让修复越修越错。
 column_synonyms:
   下单时间: order_time
-  金额: amount
-  价格: price
+  支付时间: pay_time
+  退款时间: refund_time
+  发货时间: ship_time
   注册时间: register_time
   上架时间: on_sale_time
   类目: category_id
   用户: user_id
   商品: product_id
+  金额: amount
+  价格: price
+  单价: price
+  国家: country
+  城市: country
+  订单号: invoice_no
+  商品编码: stock_code
+  商品名称: name
+  用户名: name
+  数量: quantity
+  件数: quantity
+  评分: rating
+  库存: stock
   sale_amount: amount
+  order_date: order_time
   create_time: order_time
   username: name
-  sex: gender
+  customer_id: user_id
+  product_name: name
+  unit_price: price

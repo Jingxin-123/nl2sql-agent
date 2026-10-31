@@ -135,6 +135,46 @@ def _try_permutations(pred: list[tuple], gold: list[tuple], tol: float) -> tuple
     return False, None
 
 
+def _column_signature(matrix: list[tuple], idx: int) -> tuple:
+    """某一列的取值多重集签名（用于按值而非按名字对齐两边的列）。
+
+    只用作诊断档的对齐依据，不参与严格口径：签名相同不代表同一列，
+    还必须投影后整表行集相等才算，两者同时成立才有意义。
+    """
+    from collections import Counter
+    return tuple(sorted((Counter(row[idx] for row in matrix)).items(), key=lambda kv: repr(kv[0])))
+
+
+def _align_by_values(pred_m: list[tuple], gold_m: list[tuple]) -> tuple[list[int], list[int]] | None:
+    """按列取值签名，把 gold 的每一列对齐到 pred 的一列。
+
+    返回 (gold 列下标顺序, 对应的 pred 列下标)，对齐不上返回 None。
+    动机：模型经常多给一个 id、少给一列、或把 cnt 写成 order_count，
+    取值全对却被判错。列名不可靠时，取值是唯一可靠的锚点。
+    """
+    n_pred = len(pred_m[0]) if pred_m else 0
+    n_gold = len(gold_m[0]) if gold_m else 0
+    if n_pred == 0 or n_gold == 0:
+        return None
+    pred_sigs = [_column_signature(pred_m, i) for i in range(n_pred)]
+    gold_idx: list[int] = []
+    pred_idx: list[int] = []
+    used: set[int] = set()
+    for j in range(n_gold):
+        sig = _column_signature(gold_m, j)
+        hit = next((i for i, s in enumerate(pred_sigs) if i not in used and s == sig), None)
+        if hit is None:
+            return None
+        used.add(hit)
+        gold_idx.append(j)
+        pred_idx.append(hit)
+    return gold_idx, pred_idx
+
+
+def _project(matrix: list[tuple], idxs: list[int]) -> list[tuple]:
+    return [tuple(row[i] for i in idxs) for row in matrix]
+
+
 # ---------- 离线评估：结果集比对 ----------
 
 def compare_results(
@@ -186,33 +226,64 @@ def compare_results(
 
     n_cols_pred = _column_count(pred_rows, pred_cols)
     n_cols_gold = _column_count(gold_rows, gold_cols)
-    if n_cols_pred != n_cols_gold:
-        return {**base, "match": False, "kind": "mismatch",
-                "reason": f"列数不同：{n_cols_pred} vs {n_cols_gold}"}
+    base["pred_col_count"] = n_cols_pred
+    base["gold_col_count"] = n_cols_gold
 
     pred_m = _to_matrix(pred_rows, pred_cols)
     gold_m = _to_matrix(gold_rows, gold_cols)
 
-    if _multiset_equal(pred_m, gold_m, tol):
-        return {**base, "match": True, "kind": "exact", "reason": "结果集完全一致"}
+    if n_cols_pred == n_cols_gold:
+        if _multiset_equal(pred_m, gold_m, tol):
+            return {**base, "match": True, "kind": "exact", "reason": "结果集完全一致"}
 
-    ok, perm = _try_permutations(pred_m, gold_m, tol)
-    if ok:
-        return {**base, "match": True, "kind": "column_permuted",
-                "reason": f"列顺序不同但内容一致，命中置换 {perm}",
-                "permutation": list(perm) if perm else None}
+        ok, perm = _try_permutations(pred_m, gold_m, tol)
+        if ok:
+            return {**base, "match": True, "kind": "column_permuted",
+                    "reason": f"列顺序不同但内容一致，命中置换 {perm}",
+                    "permutation": list(perm) if perm else None}
 
-    return {**base, "match": False, "kind": "rowcount_only",
-            "reason": "行数一致但结果值不一致（旧口径会误判为正确）"}
+        return {**base, "match": False, "kind": "rowcount_only",
+                "reason": "行数一致但结果值不一致（旧口径会误判为正确）"}
+
+    # 列数不同：先按取值把两边的列对齐，判断是不是「只是多给/少给了一列」。
+    # 严格口径不认这两种，但必须与「算错」分开统计——30 条实测里 6 条错误
+    # 属于这类，混在一起会把准确率压低 20pt，掩盖真正的问题。
+    if n_cols_pred > n_cols_gold:
+        aligned = _align_by_values(pred_m, gold_m)
+        if aligned and _multiset_equal(_project(pred_m, aligned[1]), gold_m, tol):
+            extra = n_cols_pred - n_cols_gold
+            return {**base, "match": False, "kind": "column_superset",
+                    "reason": f"多给了 {extra} 列，gold 的列取值全对"}
+    else:
+        aligned = _align_by_values(gold_m, pred_m)
+        if aligned and _multiset_equal(pred_m, _project(gold_m, aligned[1]), tol):
+            missing = n_cols_gold - n_cols_pred
+            return {**base, "match": False, "kind": "column_subset",
+                    "reason": f"少给了 {missing} 列，已给的列取值全对"}
+
+    return {**base, "match": False, "kind": "mismatch",
+            "reason": f"列数不同且取值不同：{n_cols_pred} vs {n_cols_gold}"}
 
 
 def is_correct(comparison: dict) -> bool:
-    """评估主口径：只认 exact / column_permuted，both_empty 单独统计。
+    """评估主口径（严格）：只认 exact / column_permuted，both_empty 单独统计。
 
     空结果判对会虚高准确率，所以从主口径里排除，
     但保留 kind=both_empty 让调用方自行决定是否计入。
     """
     return comparison.get("kind") in ("exact", "column_permuted")
+
+
+def is_correct_loose(comparison: dict) -> bool:
+    """宽松口径：追加「列多给/少给但取值全对」两档，用于区分口径问题与真错。
+
+    这两个 kind 的 match 仍是 False——严格 EX 不认它们，否则「模型随手
+    多返回一个 id」会被算成答对，评估就失去约束力。宽松口径只用于
+    回答另一个问题：「答案本身算对了吗」。
+    """
+    return comparison.get("kind") in (
+        "exact", "column_permuted", "column_superset", "column_subset",
+    )
 
 
 # ---------- 运行时自检：无 gold 时的启发式判定 ----------

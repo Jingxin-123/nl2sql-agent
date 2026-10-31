@@ -1,8 +1,13 @@
-"""初始化数据库：建库、建表、灌入自造电商测试数据、创建只读账号。
+"""【已停用】旧自造 5 表库（nl2sql_demo）的建库灌数脚本。
 
-用法：
-  python scripts/init_db.py
-（需要先在 .env 里填好 DB_ADMIN_PASSWORD 管理员密码）
+项目已切换到 nl2sql_shop（UCI Online Retail II 真实电商数据，12 张表），
+本脚本生成的是旧的 100 用户 / 50 商品小库，表结构（gender、city、
+orders.product_id）在新库里都不存在，直接跑会报错或污染数据，因此保留代码
+但默认拒绝执行，仅作历史参考。
+
+当前建库方式：
+  mysql -uroot -p < data/init_shop.sql        # 建库建表 + 只读账号授权
+  python scripts/import_online_retail.py      # 自动建库建表并灌入真实数据
 """
 import random
 import sys
@@ -142,4 +147,11 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    print("⚠️  本脚本已停用：它建的是旧的 nl2sql_demo 自造 5 表库，")
+    print("    与当前目标库 nl2sql_shop 的表结构不兼容。")
+    print()
+    print("    建库请用：")
+    print("      mysql -uroot -p < data/init_shop.sql")
+    print("      python scripts/import_online_retail.py")
+    raise SystemExit(0)
+    main()  # noqa: unreachable —— 如需重建旧库，删掉上面三行后放开本行

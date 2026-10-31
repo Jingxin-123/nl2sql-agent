@@ -32,6 +32,12 @@ class QueryResponse(BaseModel):
     rewritten_question: Optional[str] = Field(
         None, description="指代消解后实际用于生成 SQL 的问题（无历史时同原问题）"
     )
+    spec: Optional[dict] = Field(
+        None, description="语义层解析出的结构化问题表示（指标/维度/过滤/时间），可空"
+    )
+    clarify: bool = Field(
+        False, description="为 true 表示问题信息不足，answer 是一句反问，本轮没有执行 SQL"
+    )
 
 
 class HealthResponse(BaseModel):

@@ -83,7 +83,8 @@ def repair_sql(
         last_sql=last_sql,
         fuzzy_hint=fuzzy_hint,
     )
-    resp = chat(messages=[{"role": "user", "content": prompt}], temperature=0.1)
+    resp = chat(messages=[{"role": "user", "content": prompt}], temperature=0.1,
+                reasoning_effort="low")
     new_sql = (resp.choices[0].message.content or "").strip()
     # 清洗：去掉 Markdown 代码块
     if new_sql.startswith("```"):

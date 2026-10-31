@@ -61,8 +61,14 @@ def ensure_session(session_id: Optional[str]) -> str:
 
 
 def append_turn(session_id: str, question: str, answer: str,
-                sql: Optional[str] = None, rewritten: Optional[str] = None) -> None:
-    """记录一轮问答。history 只存「问题 + 最终结论」，不存工具调用 trace。"""
+                sql: Optional[str] = None, rewritten: Optional[str] = None,
+                spec: Optional[dict] = None) -> None:
+    """记录一轮问答。history 只存「问题 + 最终结论」，不存工具调用 trace。
+
+    spec 单独存在会话上，不进 history：它是「上一轮到底要算什么」的结构化状态，
+    下一轮要拿它做增量（换指标、加过滤、改时间），而不是拼进 messages 让模型
+    从两段文字里反推。只保留最近一份——多轮继承只需要上一轮。
+    """
     with _lock:
         s = _sessions.setdefault(
             session_id, {"history": [], "created_at": time.time(), "updated_at": time.time()}
@@ -73,6 +79,8 @@ def append_turn(session_id: str, question: str, answer: str,
         s["history"].append(
             {"role": "assistant", "content": answer, "sql": sql, "ts": time.time()}
         )
+        if spec:
+            s["last_spec"] = spec
         # 只保留最近 N 轮
         del s["history"][: max(0, len(s["history"]) - MAX_HISTORY_TURNS * 2)]
         s["updated_at"] = time.time()
@@ -89,6 +97,26 @@ def get_history(session_id: Optional[str]) -> list[dict]:
     return [{"role": m["role"], "content": m["content"]} for m in s["history"]]
 
 
+def last_sql(session_id: Optional[str]) -> Optional[str]:
+    """取最近一条成功执行过的 SQL，作为下一轮的增量基底。
+
+    只回传 SQL，不回传结果值：多轮要继承的是「怎么查的」，不是「查出了什么」。
+    结果值进上下文既费 token，又容易被模型当成事实依据复述。
+
+    失败轮次不记录 sql（见 append_turn 调用处），因此这里拿到的一定可执行，
+    否则下一轮会在一条跑不通的 SQL 上做增量修改，错误会一路累积。
+    """
+    if not session_id:
+        return None
+    s = get_session(session_id)
+    if not s:
+        return None
+    for m in reversed(s["history"]):
+        if m.get("role") == "assistant" and (m.get("sql") or "").strip():
+            return m["sql"]
+    return None
+
+
 def recent_turns(session_id: Optional[str], turns: int = 2) -> list[dict]:
     """取最近 N 轮原始记录（含 rewritten/sql），给 rewrite 提示词用。"""
     if not session_id:
@@ -97,6 +125,21 @@ def recent_turns(session_id: Optional[str], turns: int = 2) -> list[dict]:
     if not s:
         return []
     return s["history"][-turns * 2:]
+
+
+def last_spec(session_id: Optional[str]) -> Optional[dict]:
+    """取上一轮的结构化问题表示（QuerySpec 的 dict 形态）。
+
+    多轮继承的基底。没有它的话，「只看英国的」这类追问只能让模型对着一句
+    上一轮的 SQL 文本做最小修改——改没改对没有任何依据。
+    """
+    if not session_id:
+        return None
+    s = get_session(session_id)
+    if not s:
+        return None
+    spec = s.get("last_spec")
+    return spec if isinstance(spec, dict) else None
 
 
 def reset(session_id: str) -> bool:

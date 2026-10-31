@@ -1,12 +1,118 @@
 {
   "version": 1,
-  "generated_at": "2026-10-31T15:11:23",
-  "db_name": "nl2sql_demo",
+  "generated_at": "2026-10-31T18:02:41",
+  "db_name": "nl2sql_shop",
   "tables": {
-    "category": {
-      "comment": "商品类目表",
+    "cart": {
+      "comment": "购物车表（模拟派生）",
       "engine": "InnoDB",
-      "row_count": 5,
+      "row_count": 2916,
+      "row_count_estimated": true,
+      "columns": [
+        {
+          "name": "id",
+          "type": "int unsigned",
+          "data_type": "int",
+          "nullable": false,
+          "key": "PRI",
+          "default": null,
+          "comment": "购物车ID",
+          "enums": null
+        },
+        {
+          "name": "user_id",
+          "type": "int unsigned",
+          "data_type": "int",
+          "nullable": false,
+          "key": "MUL",
+          "default": null,
+          "comment": "用户ID [真实]",
+          "enums": null
+        },
+        {
+          "name": "product_id",
+          "type": "int unsigned",
+          "data_type": "int",
+          "nullable": false,
+          "key": "MUL",
+          "default": null,
+          "comment": "商品ID [真实]",
+          "enums": null
+        },
+        {
+          "name": "quantity",
+          "type": "int unsigned",
+          "data_type": "int",
+          "nullable": false,
+          "key": "",
+          "default": "1",
+          "comment": "数量 [模拟]",
+          "enums": null
+        },
+        {
+          "name": "add_time",
+          "type": "datetime",
+          "data_type": "datetime",
+          "nullable": false,
+          "key": "MUL",
+          "default": null,
+          "comment": "加入时间 [模拟] 订单前 0~3 天",
+          "enums": null
+        }
+      ],
+      "indexes": [
+        {
+          "name": "idx_add_time",
+          "unique": false,
+          "columns": [
+            "add_time"
+          ]
+        },
+        {
+          "name": "idx_product",
+          "unique": false,
+          "columns": [
+            "product_id"
+          ]
+        },
+        {
+          "name": "idx_user",
+          "unique": false,
+          "columns": [
+            "user_id"
+          ]
+        },
+        {
+          "name": "PRIMARY",
+          "unique": true,
+          "columns": [
+            "id"
+          ]
+        }
+      ],
+      "foreign_keys": [
+        {
+          "table": "cart",
+          "column": "user_id",
+          "ref_table": "user",
+          "ref_column": "id",
+          "constraint": null,
+          "source": "naming"
+        },
+        {
+          "table": "cart",
+          "column": "product_id",
+          "ref_table": "product",
+          "ref_column": "id",
+          "constraint": null,
+          "source": "naming"
+        }
+      ]
+    },
+    "category": {
+      "comment": "商品类目表（派生，9 个类目 + 其他）",
+      "engine": "InnoDB",
+      "row_count": 10,
       "row_count_estimated": true,
       "columns": [
         {
@@ -24,9 +130,9 @@
           "type": "varchar(64)",
           "data_type": "varchar",
           "nullable": false,
-          "key": "",
+          "key": "UNI",
           "default": null,
-          "comment": "类目名称",
+          "comment": "类目名称 [派生] 按 Description 关键词归类",
           "enums": null
         }
       ],
@@ -37,14 +143,183 @@
           "columns": [
             "id"
           ]
+        },
+        {
+          "name": "uk_name",
+          "unique": true,
+          "columns": [
+            "name"
+          ]
+        }
+      ],
+      "foreign_keys": []
+    },
+    "inventory": {
+      "comment": "库存表（模拟派生）",
+      "engine": "InnoDB",
+      "row_count": 4619,
+      "row_count_estimated": true,
+      "columns": [
+        {
+          "name": "id",
+          "type": "int unsigned",
+          "data_type": "int",
+          "nullable": false,
+          "key": "PRI",
+          "default": null,
+          "comment": "库存ID",
+          "enums": null
+        },
+        {
+          "name": "product_id",
+          "type": "int unsigned",
+          "data_type": "int",
+          "nullable": false,
+          "key": "UNI",
+          "default": null,
+          "comment": "商品ID [真实]",
+          "enums": null
+        },
+        {
+          "name": "stock",
+          "type": "int",
+          "data_type": "int",
+          "nullable": false,
+          "key": "MUL",
+          "default": "0",
+          "comment": "库存量 [模拟] 与销量反相关",
+          "enums": null
+        },
+        {
+          "name": "update_time",
+          "type": "datetime",
+          "data_type": "datetime",
+          "nullable": false,
+          "key": "",
+          "default": null,
+          "comment": "更新时间 [模拟] 数据集最后一天",
+          "enums": null
+        }
+      ],
+      "indexes": [
+        {
+          "name": "idx_stock",
+          "unique": false,
+          "columns": [
+            "stock"
+          ]
+        },
+        {
+          "name": "PRIMARY",
+          "unique": true,
+          "columns": [
+            "id"
+          ]
+        },
+        {
+          "name": "uk_product",
+          "unique": true,
+          "columns": [
+            "product_id"
+          ]
+        }
+      ],
+      "foreign_keys": [
+        {
+          "table": "inventory",
+          "column": "product_id",
+          "ref_table": "product",
+          "ref_column": "id",
+          "constraint": null,
+          "source": "naming"
+        }
+      ]
+    },
+    "logistics": {
+      "comment": "物流表（模拟派生）",
+      "engine": "InnoDB",
+      "row_count": 35940,
+      "row_count_estimated": true,
+      "columns": [
+        {
+          "name": "id",
+          "type": "int unsigned",
+          "data_type": "int",
+          "nullable": false,
+          "key": "PRI",
+          "default": null,
+          "comment": "物流ID",
+          "enums": null
+        },
+        {
+          "name": "order_id",
+          "type": "int unsigned",
+          "data_type": "int",
+          "nullable": false,
+          "key": "UNI",
+          "default": null,
+          "comment": "订单ID [真实]",
+          "enums": null
+        },
+        {
+          "name": "status",
+          "type": "varchar(16)",
+          "data_type": "varchar",
+          "nullable": false,
+          "key": "MUL",
+          "default": null,
+          "comment": "物流状态 [模拟] delivered/shipped/pending",
+          "enums": [
+            "delivered"
+          ]
+        },
+        {
+          "name": "ship_time",
+          "type": "datetime",
+          "data_type": "datetime",
+          "nullable": false,
+          "key": "MUL",
+          "default": null,
+          "comment": "发货时间 [模拟] 下单后 1~3 天",
+          "enums": null
+        }
+      ],
+      "indexes": [
+        {
+          "name": "idx_ship_time",
+          "unique": false,
+          "columns": [
+            "ship_time"
+          ]
+        },
+        {
+          "name": "idx_status",
+          "unique": false,
+          "columns": [
+            "status"
+          ]
+        },
+        {
+          "name": "PRIMARY",
+          "unique": true,
+          "columns": [
+            "id"
+          ]
+        },
+        {
+          "name": "uk_order",
+          "unique": true,
+          "columns": [
+            "order_id"
+          ]
         }
       ],
       "foreign_keys": []
     },
     "order_item": {
-      "comment": "订单明细表",
+      "comment": "订单明细表（真实交易行）",
       "engine": "InnoDB",
-      "row_count": 500,
+      "row_count": 801000,
       "row_count_estimated": true,
       "columns": [
         {
@@ -64,7 +339,7 @@
           "nullable": false,
           "key": "MUL",
           "default": null,
-          "comment": "订单ID",
+          "comment": "订单ID [真实]",
           "enums": null
         },
         {
@@ -74,7 +349,7 @@
           "nullable": false,
           "key": "MUL",
           "default": null,
-          "comment": "商品ID",
+          "comment": "商品ID [真实]",
           "enums": null
         },
         {
@@ -84,7 +359,7 @@
           "nullable": false,
           "key": "",
           "default": "1",
-          "comment": "数量",
+          "comment": "数量 [真实] 已剔除负数行",
           "enums": null
         },
         {
@@ -94,7 +369,7 @@
           "nullable": false,
           "key": "",
           "default": null,
-          "comment": "明细金额",
+          "comment": "明细金额 [派生] quantity * 单价",
           "enums": null
         }
       ],
@@ -133,9 +408,9 @@
       ]
     },
     "orders": {
-      "comment": "订单表",
+      "comment": "订单表（仅有效交易，已剔除取消单/散客/退货行）",
       "engine": "InnoDB",
-      "row_count": 500,
+      "row_count": 36720,
       "row_count_estimated": true,
       "columns": [
         {
@@ -149,23 +424,23 @@
           "enums": null
         },
         {
+          "name": "invoice_no",
+          "type": "varchar(24)",
+          "data_type": "varchar",
+          "nullable": false,
+          "key": "UNI",
+          "default": null,
+          "comment": "订单号 [真实] 原始 Invoice",
+          "enums": null
+        },
+        {
           "name": "user_id",
           "type": "int unsigned",
           "data_type": "int",
           "nullable": false,
           "key": "MUL",
           "default": null,
-          "comment": "用户ID",
-          "enums": null
-        },
-        {
-          "name": "product_id",
-          "type": "int unsigned",
-          "data_type": "int",
-          "nullable": false,
-          "key": "MUL",
-          "default": null,
-          "comment": "商品ID",
+          "comment": "用户ID [真实]",
           "enums": null
         },
         {
@@ -173,9 +448,9 @@
           "type": "decimal(12,2)",
           "data_type": "decimal",
           "nullable": false,
-          "key": "",
+          "key": "MUL",
           "default": null,
-          "comment": "订单金额",
+          "comment": "订单金额 [派生] SUM(明细金额)",
           "enums": null
         },
         {
@@ -185,10 +460,9 @@
           "nullable": false,
           "key": "MUL",
           "default": "paid",
-          "comment": "状态: paid/refunded",
+          "comment": "状态 [派生] 本表只含有效交易，固定 paid",
           "enums": [
-            "paid",
-            "refunded"
+            "paid"
           ]
         },
         {
@@ -198,23 +472,23 @@
           "nullable": false,
           "key": "MUL",
           "default": null,
-          "comment": "下单时间",
+          "comment": "下单时间 [真实] 原始 InvoiceDate",
           "enums": null
         }
       ],
       "indexes": [
         {
+          "name": "idx_amount",
+          "unique": false,
+          "columns": [
+            "amount"
+          ]
+        },
+        {
           "name": "idx_order_time",
           "unique": false,
           "columns": [
             "order_time"
-          ]
-        },
-        {
-          "name": "idx_product",
-          "unique": false,
-          "columns": [
-            "product_id"
           ]
         },
         {
@@ -237,6 +511,13 @@
           "columns": [
             "id"
           ]
+        },
+        {
+          "name": "uk_invoice",
+          "unique": true,
+          "columns": [
+            "invoice_no"
+          ]
         }
       ],
       "foreign_keys": [
@@ -247,21 +528,119 @@
           "ref_column": "id",
           "constraint": null,
           "source": "naming"
-        },
-        {
-          "table": "orders",
-          "column": "product_id",
-          "ref_table": "product",
-          "ref_column": "id",
-          "constraint": null,
-          "source": "naming"
         }
       ]
     },
-    "product": {
-      "comment": "商品表",
+    "payment": {
+      "comment": "支付表（模拟派生，用于支付方式维度分析）",
       "engine": "InnoDB",
-      "row_count": 50,
+      "row_count": 35775,
+      "row_count_estimated": true,
+      "columns": [
+        {
+          "name": "id",
+          "type": "int unsigned",
+          "data_type": "int",
+          "nullable": false,
+          "key": "PRI",
+          "default": null,
+          "comment": "支付ID",
+          "enums": null
+        },
+        {
+          "name": "order_id",
+          "type": "int unsigned",
+          "data_type": "int",
+          "nullable": false,
+          "key": "MUL",
+          "default": null,
+          "comment": "订单ID [真实]",
+          "enums": null
+        },
+        {
+          "name": "method",
+          "type": "varchar(16)",
+          "data_type": "varchar",
+          "nullable": false,
+          "key": "MUL",
+          "default": null,
+          "comment": "支付方式 [模拟] card/paypal/transfer/cash 按哈希分配",
+          "enums": [
+            "card",
+            "cash",
+            "paypal",
+            "transfer"
+          ]
+        },
+        {
+          "name": "amount",
+          "type": "decimal(12,2)",
+          "data_type": "decimal",
+          "nullable": false,
+          "key": "",
+          "default": null,
+          "comment": "支付金额 [派生] 等于订单金额",
+          "enums": null
+        },
+        {
+          "name": "pay_time",
+          "type": "datetime",
+          "data_type": "datetime",
+          "nullable": false,
+          "key": "MUL",
+          "default": null,
+          "comment": "支付时间 [派生] 下单后 0~30 分钟",
+          "enums": null
+        },
+        {
+          "name": "status",
+          "type": "varchar(16)",
+          "data_type": "varchar",
+          "nullable": false,
+          "key": "",
+          "default": "success",
+          "comment": "支付状态 [模拟]",
+          "enums": [
+            "success"
+          ]
+        }
+      ],
+      "indexes": [
+        {
+          "name": "idx_method",
+          "unique": false,
+          "columns": [
+            "method"
+          ]
+        },
+        {
+          "name": "idx_order",
+          "unique": false,
+          "columns": [
+            "order_id"
+          ]
+        },
+        {
+          "name": "idx_pay_time",
+          "unique": false,
+          "columns": [
+            "pay_time"
+          ]
+        },
+        {
+          "name": "PRIMARY",
+          "unique": true,
+          "columns": [
+            "id"
+          ]
+        }
+      ],
+      "foreign_keys": []
+    },
+    "product": {
+      "comment": "商品表（真实 5131 个商品编码）",
+      "engine": "InnoDB",
+      "row_count": 4728,
       "row_count_estimated": true,
       "columns": [
         {
@@ -275,13 +654,23 @@
           "enums": null
         },
         {
+          "name": "stock_code",
+          "type": "varchar(32)",
+          "data_type": "varchar",
+          "nullable": false,
+          "key": "UNI",
+          "default": null,
+          "comment": "商品编码 [真实] 原始 StockCode",
+          "enums": null
+        },
+        {
           "name": "name",
-          "type": "varchar(128)",
+          "type": "varchar(160)",
           "data_type": "varchar",
           "nullable": false,
           "key": "",
           "default": null,
-          "comment": "商品名称",
+          "comment": "商品名称 [真实] 原始 Description",
           "enums": null
         },
         {
@@ -291,7 +680,17 @@
           "nullable": false,
           "key": "MUL",
           "default": null,
-          "comment": "类目ID",
+          "comment": "类目ID [派生] 关键词归类",
+          "enums": null
+        },
+        {
+          "name": "supplier_id",
+          "type": "int unsigned",
+          "data_type": "int",
+          "nullable": false,
+          "key": "MUL",
+          "default": null,
+          "comment": "供应商ID [模拟] 按哈希分配",
           "enums": null
         },
         {
@@ -301,7 +700,7 @@
           "nullable": false,
           "key": "MUL",
           "default": null,
-          "comment": "价格",
+          "comment": "参考单价 [派生] 取该商品出现频次最高的单价",
           "enums": null
         },
         {
@@ -311,7 +710,7 @@
           "nullable": false,
           "key": "",
           "default": null,
-          "comment": "上架时间",
+          "comment": "首次售出时间 [派生]",
           "enums": null
         }
       ],
@@ -331,10 +730,24 @@
           ]
         },
         {
+          "name": "idx_supplier",
+          "unique": false,
+          "columns": [
+            "supplier_id"
+          ]
+        },
+        {
           "name": "PRIMARY",
           "unique": true,
           "columns": [
             "id"
+          ]
+        },
+        {
+          "name": "uk_stock_code",
+          "unique": true,
+          "columns": [
+            "stock_code"
           ]
         }
       ],
@@ -346,13 +759,21 @@
           "ref_column": "id",
           "constraint": null,
           "source": "naming"
+        },
+        {
+          "table": "product",
+          "column": "supplier_id",
+          "ref_table": "supplier",
+          "ref_column": "id",
+          "constraint": null,
+          "source": "naming"
         }
       ]
     },
-    "user": {
-      "comment": "用户表",
+    "refund": {
+      "comment": "退款表（真实取消/退货数据；与原订单号无重叠，不可 JOIN orders）",
       "engine": "InnoDB",
-      "row_count": 100,
+      "row_count": 21810,
       "row_count_estimated": true,
       "columns": [
         {
@@ -362,7 +783,279 @@
           "nullable": false,
           "key": "PRI",
           "default": null,
-          "comment": "用户ID",
+          "comment": "退款ID",
+          "enums": null
+        },
+        {
+          "name": "invoice_no",
+          "type": "varchar(24)",
+          "data_type": "varchar",
+          "nullable": false,
+          "key": "MUL",
+          "default": null,
+          "comment": "退款单号 [真实] 原始 Invoice，C 开头为取消单",
+          "enums": null
+        },
+        {
+          "name": "user_id",
+          "type": "int unsigned",
+          "data_type": "int",
+          "nullable": false,
+          "key": "MUL",
+          "default": "0",
+          "comment": "用户ID [真实] 0 表示该行无客户ID",
+          "enums": null
+        },
+        {
+          "name": "product_id",
+          "type": "int unsigned",
+          "data_type": "int",
+          "nullable": false,
+          "key": "MUL",
+          "default": "0",
+          "comment": "商品ID [真实] 0 表示非实物行",
+          "enums": null
+        },
+        {
+          "name": "quantity",
+          "type": "int",
+          "data_type": "int",
+          "nullable": false,
+          "key": "",
+          "default": "1",
+          "comment": "退货数量 [真实] 取绝对值",
+          "enums": null
+        },
+        {
+          "name": "amount",
+          "type": "decimal(12,2)",
+          "data_type": "decimal",
+          "nullable": false,
+          "key": "",
+          "default": null,
+          "comment": "退款金额 [真实] 数量*单价，取绝对值",
+          "enums": null
+        },
+        {
+          "name": "reason",
+          "type": "varchar(32)",
+          "data_type": "varchar",
+          "nullable": false,
+          "key": "",
+          "default": "customer_return",
+          "comment": "退款原因 [模拟]",
+          "enums": [
+            "customer_return"
+          ]
+        },
+        {
+          "name": "refund_time",
+          "type": "datetime",
+          "data_type": "datetime",
+          "nullable": false,
+          "key": "MUL",
+          "default": null,
+          "comment": "退款时间 [真实] 原始 InvoiceDate",
+          "enums": null
+        }
+      ],
+      "indexes": [
+        {
+          "name": "idx_invoice",
+          "unique": false,
+          "columns": [
+            "invoice_no"
+          ]
+        },
+        {
+          "name": "idx_product",
+          "unique": false,
+          "columns": [
+            "product_id"
+          ]
+        },
+        {
+          "name": "idx_refund_time",
+          "unique": false,
+          "columns": [
+            "refund_time"
+          ]
+        },
+        {
+          "name": "idx_user",
+          "unique": false,
+          "columns": [
+            "user_id"
+          ]
+        },
+        {
+          "name": "PRIMARY",
+          "unique": true,
+          "columns": [
+            "id"
+          ]
+        }
+      ],
+      "foreign_keys": [
+        {
+          "table": "refund",
+          "column": "user_id",
+          "ref_table": "user",
+          "ref_column": "id",
+          "constraint": null,
+          "source": "naming"
+        },
+        {
+          "table": "refund",
+          "column": "product_id",
+          "ref_table": "product",
+          "ref_column": "id",
+          "constraint": null,
+          "source": "naming"
+        }
+      ]
+    },
+    "review": {
+      "comment": "商品评价表（模拟派生，约 30% 订单生成）",
+      "engine": "InnoDB",
+      "row_count": 11108,
+      "row_count_estimated": true,
+      "columns": [
+        {
+          "name": "id",
+          "type": "int unsigned",
+          "data_type": "int",
+          "nullable": false,
+          "key": "PRI",
+          "default": null,
+          "comment": "评价ID",
+          "enums": null
+        },
+        {
+          "name": "user_id",
+          "type": "int unsigned",
+          "data_type": "int",
+          "nullable": false,
+          "key": "MUL",
+          "default": null,
+          "comment": "用户ID [真实]",
+          "enums": null
+        },
+        {
+          "name": "product_id",
+          "type": "int unsigned",
+          "data_type": "int",
+          "nullable": false,
+          "key": "MUL",
+          "default": null,
+          "comment": "商品ID [真实]",
+          "enums": null
+        },
+        {
+          "name": "rating",
+          "type": "tinyint unsigned",
+          "data_type": "tinyint",
+          "nullable": false,
+          "key": "MUL",
+          "default": null,
+          "comment": "评分 1-5 [模拟] 偏正分布",
+          "enums": [
+            "5"
+          ]
+        },
+        {
+          "name": "content",
+          "type": "varchar(255)",
+          "data_type": "varchar",
+          "nullable": false,
+          "key": "",
+          "default": "",
+          "comment": "评价内容 [模拟] 按评分选模板",
+          "enums": [
+            "非常满意，质量超出预期"
+          ]
+        },
+        {
+          "name": "create_time",
+          "type": "datetime",
+          "data_type": "datetime",
+          "nullable": false,
+          "key": "MUL",
+          "default": null,
+          "comment": "评价时间 [模拟] 下单后 1~30 天",
+          "enums": null
+        }
+      ],
+      "indexes": [
+        {
+          "name": "idx_create_time",
+          "unique": false,
+          "columns": [
+            "create_time"
+          ]
+        },
+        {
+          "name": "idx_product",
+          "unique": false,
+          "columns": [
+            "product_id"
+          ]
+        },
+        {
+          "name": "idx_rating",
+          "unique": false,
+          "columns": [
+            "rating"
+          ]
+        },
+        {
+          "name": "idx_user",
+          "unique": false,
+          "columns": [
+            "user_id"
+          ]
+        },
+        {
+          "name": "PRIMARY",
+          "unique": true,
+          "columns": [
+            "id"
+          ]
+        }
+      ],
+      "foreign_keys": [
+        {
+          "table": "review",
+          "column": "user_id",
+          "ref_table": "user",
+          "ref_column": "id",
+          "constraint": null,
+          "source": "naming"
+        },
+        {
+          "table": "review",
+          "column": "product_id",
+          "ref_table": "product",
+          "ref_column": "id",
+          "constraint": null,
+          "source": "naming"
+        }
+      ]
+    },
+    "supplier": {
+      "comment": "供应商表（模拟派生）",
+      "engine": "InnoDB",
+      "row_count": 40,
+      "row_count_estimated": true,
+      "columns": [
+        {
+          "name": "id",
+          "type": "int unsigned",
+          "data_type": "int",
+          "nullable": false,
+          "key": "PRI",
+          "default": null,
+          "comment": "供应商ID",
           "enums": null
         },
         {
@@ -372,37 +1065,82 @@
           "nullable": false,
           "key": "",
           "default": null,
-          "comment": "用户姓名",
+          "comment": "供应商名称 [模拟] 原始数据无供应商信息",
           "enums": null
         },
         {
-          "name": "gender",
-          "type": "varchar(8)",
+          "name": "country",
+          "type": "varchar(64)",
           "data_type": "varchar",
           "nullable": false,
           "key": "",
-          "default": "男",
-          "comment": "性别",
+          "default": null,
+          "comment": "供应商所在国家 [模拟]",
           "enums": [
-            "女",
-            "男"
+            "Belgium",
+            "France",
+            "Germany",
+            "Netherlands",
+            "United Kingdom"
           ]
         },
         {
-          "name": "city",
-          "type": "varchar(32)",
+          "name": "contact",
+          "type": "varchar(64)",
+          "data_type": "varchar",
+          "nullable": false,
+          "key": "",
+          "default": null,
+          "comment": "联系方式 [模拟]",
+          "enums": null
+        }
+      ],
+      "indexes": [
+        {
+          "name": "PRIMARY",
+          "unique": true,
+          "columns": [
+            "id"
+          ]
+        }
+      ],
+      "foreign_keys": []
+    },
+    "user": {
+      "comment": "用户表（真实数据集 5942 个客户）",
+      "engine": "InnoDB",
+      "row_count": 5973,
+      "row_count_estimated": true,
+      "columns": [
+        {
+          "name": "id",
+          "type": "int unsigned",
+          "data_type": "int",
+          "nullable": false,
+          "key": "PRI",
+          "default": null,
+          "comment": "用户ID [真实] 数据集原始 Customer ID",
+          "enums": null
+        },
+        {
+          "name": "name",
+          "type": "varchar(48)",
+          "data_type": "varchar",
+          "nullable": false,
+          "key": "",
+          "default": null,
+          "comment": "用户名称 [模拟] 原始数据已匿名，统一为 Customer+ID",
+          "enums": null
+        },
+        {
+          "name": "country",
+          "type": "varchar(64)",
           "data_type": "varchar",
           "nullable": false,
           "key": "MUL",
           "default": null,
-          "comment": "城市",
-          "enums": [
-            "上海",
-            "北京",
-            "广州",
-            "杭州",
-            "深圳"
-          ]
+          "comment": "所在国家 [真实] 原始 Country 字段取众数",
+          "enums": null
         },
         {
           "name": "register_time",
@@ -411,16 +1149,16 @@
           "nullable": false,
           "key": "MUL",
           "default": null,
-          "comment": "注册时间",
+          "comment": "注册时间 [派生] 取该用户首次下单时间",
           "enums": null
         }
       ],
       "indexes": [
         {
-          "name": "idx_city",
+          "name": "idx_country",
           "unique": false,
           "columns": [
-            "city"
+            "country"
           ]
         },
         {
@@ -443,6 +1181,30 @@
   },
   "relations": [
     {
+      "table": "cart",
+      "column": "user_id",
+      "ref_table": "user",
+      "ref_column": "id",
+      "constraint": null,
+      "source": "naming"
+    },
+    {
+      "table": "cart",
+      "column": "product_id",
+      "ref_table": "product",
+      "ref_column": "id",
+      "constraint": null,
+      "source": "naming"
+    },
+    {
+      "table": "inventory",
+      "column": "product_id",
+      "ref_table": "product",
+      "ref_column": "id",
+      "constraint": null,
+      "source": "naming"
+    },
+    {
       "table": "order_item",
       "column": "product_id",
       "ref_table": "product",
@@ -459,7 +1221,31 @@
       "source": "naming"
     },
     {
-      "table": "orders",
+      "table": "product",
+      "column": "category_id",
+      "ref_table": "category",
+      "ref_column": "id",
+      "constraint": null,
+      "source": "naming"
+    },
+    {
+      "table": "product",
+      "column": "supplier_id",
+      "ref_table": "supplier",
+      "ref_column": "id",
+      "constraint": null,
+      "source": "naming"
+    },
+    {
+      "table": "refund",
+      "column": "user_id",
+      "ref_table": "user",
+      "ref_column": "id",
+      "constraint": null,
+      "source": "naming"
+    },
+    {
+      "table": "refund",
       "column": "product_id",
       "ref_table": "product",
       "ref_column": "id",
@@ -467,19 +1253,27 @@
       "source": "naming"
     },
     {
-      "table": "product",
-      "column": "category_id",
-      "ref_table": "category",
+      "table": "review",
+      "column": "user_id",
+      "ref_table": "user",
+      "ref_column": "id",
+      "constraint": null,
+      "source": "naming"
+    },
+    {
+      "table": "review",
+      "column": "product_id",
+      "ref_table": "product",
       "ref_column": "id",
       "constraint": null,
       "source": "naming"
     }
   ],
   "stats": {
-    "table_count": 5,
-    "column_count": 23,
-    "relation_count": 4,
-    "enum_sampled_columns": 3
+    "table_count": 12,
+    "column_count": 61,
+    "relation_count": 11,
+    "enum_sampled_columns": 8
   },
-  "fingerprint": "51cf0c90917d"
+  "fingerprint": "57c2853689c7"
 }

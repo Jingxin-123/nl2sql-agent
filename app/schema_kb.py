@@ -42,6 +42,15 @@ DEFAULT_MAX_CARDINALITY = 12
 ALWAYS_KEEP_KEYS = {"PRI"}
 # 时间列是通用过滤维度（"上月""昨天""最近30天"），一律保留
 DATETIME_TYPES = {"datetime", "date", "timestamp", "time"}
+# 数值型的「度量列」一律保留，绝不参与裁剪。
+# 真实踩过：问「每个商品的累计销量」，order_item 被裁到只剩 id / product_id，
+# quantity 因为注释写的是「数量」、问题里是「销量」，2-gram 命不中就被删了。
+# 模型看不到任何数量列，只能去 orders 数订单条数，产出 COUNT(orders.id) —— 全错。
+# 度量列是聚合的对象，数量又少，为省几十 token 裁掉它是纯粹的负收益。
+MEASURE_TYPES = {
+    "int", "integer", "bigint", "smallint", "mediumint", "tinyint",
+    "decimal", "numeric", "float", "double", "real", "bit",
+}
 
 
 def _q(name: str) -> str:
@@ -478,11 +487,12 @@ def slice_table(
         for c in cols:
             # 必留：主键、外键（JOIN 要用）、时间列（过滤维度）、带枚举值的列
             # （枚举列几乎都是 WHERE 的候选，且"销售额"这类口径就依赖 status='paid'，
-            #  裁掉它会让模型不知道该怎么算）
+            #  裁掉它会让模型不知道该怎么算）、数值度量列（聚合的对象）
             always = (
                 c["key"] in ALWAYS_KEEP_KEYS
                 or c["name"] in fk_cols
                 or c.get("data_type") in DATETIME_TYPES
+                or c.get("data_type") in MEASURE_TYPES
                 or bool(c.get("enums"))
             )
             if always or _column_hits(c, tokens, synonyms or {}):
@@ -536,11 +546,16 @@ def slice_table(
         if all(col in kept_names for col in i["columns"])
     ]
     if idxs:
-        rendered = ", ".join(
-            f"{i['name']}({'、'.join(i['columns'])})" + ("[唯一]" if i["unique"] else "")
-            for i in idxs
-        )
-        lines.append(f"-- 索引: {rendered}")
+        # 只给「哪些列有索引」：模型不会去写索引名，但会关心某列能不能过滤。
+        # 带索引名渲染（idx_user(user_id)）时每张表多花约 75 字符买零信息。
+        # PRIMARY 跳过——主键已经在列定义里标了。
+        cols = [
+            f"{c}[唯一]" if i["unique"] else c
+            for i in idxs if i["name"] != "PRIMARY"
+            for c in i["columns"]
+        ]
+        if cols:
+            lines.append(f"-- 索引列: {', '.join(dict.fromkeys(cols))}")
     fks = [fk for fk in (meta.get("foreign_keys") or []) if fk["column"] in kept_names]
     if fks:
         rendered = ", ".join(
@@ -559,18 +574,25 @@ def slice_ddl(
     tokens: set[str] | None = None,
     synonyms: dict[str, str] | None = None,
     with_closure: bool = True,
+    full_tables: Iterable[str] | None = None,
 ) -> str:
-    """多表切片。默认先补 JOIN 桥接表，再逐表裁剪渲染。"""
+    """多表切片。默认先补 JOIN 桥接表，再逐表裁剪渲染。
+
+    full_tables：这些表不裁列。给多轮场景的「锚定表」用——上一轮 SQL 用过
+    的表，本轮要拿它做增量修改。裁掉一列，模型就会以为上一轮那个列不存在，
+    于是放弃增量、重新另造一张表，prev_sql 白给。
+    """
     names = list(table_names)
     if with_closure:
         names = join_closure(kb, names)
     tables = kb.get("tables", {})
+    full = set(full_tables or ())
     chunks: list[str] = []
     for n in names:
         if n not in tables:
             continue
         meta = dict(tables[n], name=n)  # 表名本身不存在 columns 里，补上
-        chunks.append(slice_table(meta, tokens, synonyms))
+        chunks.append(slice_table(meta, None if n in full else tokens, synonyms))
     return "\n\n".join(chunks)
 
 

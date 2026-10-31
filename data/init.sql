@@ -1,12 +1,9 @@
 -- ============================================================
--- 数据分析助手 Agent：MySQL 初始化 SQL
--- 建库 + 建表（5 张电商表）+ 只读账号
--- 数据灌入由 scripts/init_db.py 执行（可复现、可控）
+-- 【已停用】旧自造 5 表库（nl2sql_demo）的建库脚本
 --
--- 手动执行方式：
---   mysql -uroot -p < data/init.sql
--- 推荐方式：
---   python scripts/init_db.py   （会自动执行本文件并灌测试数据）
+-- 项目已切换到 nl2sql_shop（UCI Online Retail II 真实数据，12 张表），
+-- 当前建库请用 data/init_shop.sql。本文件保留仅作历史参考，
+-- 新环境不要执行——建出来的表结构与现有语义层（metrics.yaml）对不上。
 -- ============================================================
 
 CREATE DATABASE IF NOT EXISTS nl2sql_demo
