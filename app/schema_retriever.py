@@ -82,6 +82,60 @@ def infer_relations(schema: dict) -> list[str]:
 
 # ---------- 相关度检索 ----------
 
+def _tables_in(text: str) -> set[str]:
+    """从指标 formula 里认出它依赖哪些表。
+
+    metrics.yaml 的 formula 有两种写法，都要覆盖：
+    - 带 FROM 的完整片段：FROM orders
+    - 只有限定列名的表达式：SUM(orders.amount)
+    """
+    text = text or ""
+    tables = set(re.findall(r"(?:FROM|JOIN)\s+`?(\w+)`?", text, re.I))
+    tables |= set(re.findall(r"\b([a-z_][a-z0-9_]*)\.\w+", text))
+    return tables
+
+
+@lru_cache(maxsize=1)
+def build_synonym_index() -> dict[str, set[str]]:
+    """把语义层编译成 {业务词: {表名或列名}} 的反查表。
+
+    此前 metrics.yaml 的 synonyms 只被当作文本拼进 prompt，从未参与打分，
+    所以「销售额」这类核心指标命不中 orders 表，得 0 分后被过滤掉。
+    """
+    index: dict[str, set[str]] = {}
+
+    def add(word: str, target: str) -> None:
+        w = (word or "").strip().lower()
+        if w:
+            index.setdefault(w, set()).add(target)
+
+    metrics = load_metrics()
+    for name, meta in (metrics.get("metrics") or {}).items():
+        tables = _tables_in(meta.get("formula", ""))
+        # 指标名本身也当作同义词：用户说「销售额」，与 synonyms 里的词等价
+        for word in [name, *(meta.get("synonyms") or [])]:
+            # 指标名常写成「客单价 ARPU」，按空白/分隔符拆开才能被子串命中
+            for piece in re.split(r"[\s/、，,]+", word):
+                for table in tables:
+                    add(piece, table)
+
+    for word, column in (metrics.get("column_synonyms") or {}).items():
+        add(word, column)
+
+    return index
+
+
+def match_synonyms(question: str) -> dict[str, set[str]]:
+    """在原始问题里做子串匹配，找出命中的业务词及其目标。
+
+    必须用原始串，不能用 _tokenize 的结果：中文按 2 字切片后，
+    「销售额」会变成「销售」「售额」两个碎片，三字词在 token 里根本不存在，
+    拿 token 去比对必然漏。
+    """
+    q = question.lower()
+    return {word: targets for word, targets in build_synonym_index().items() if word in q}
+
+
 def _tokenize(text: str) -> list[str]:
     """把中文/英文/数字问题切成检索词。"""
     # 中文按字词切分（2 元 gram），英文按小写词
