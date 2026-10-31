@@ -4,27 +4,45 @@
 - C：A + Schema 检索（把相关表 DDL 喂给 LLM）
 - D：C + 完整 Agent（工具编排 + 安全校验 + 错误自恢复）
 
-指标：
-- SQL 可执行率（执行不报错的比例）
-- 准确率（与 gold SQL 结果行数一致的占比，简化口径）
-- 平均响应耗时
+指标（口径已修正）：
+- 可执行率：生成 SQL 能跑通的比例
+- 准确率(EX)：结果集与 gold **逐值一致**的比例（顺序无关、数值带容差）
+- 旧口径对照：仅比对行数的旧判定，保留下来用于量化口径偏差
+- 行数对内容错：行数一致但值不同的条数，这是旧口径虚高的直接来源
+
+为什么必须改口径：
+30 条测试集里 17 条 gold 只有 1 行，一条 `SELECT 1` 就能被判对，
+旧口径的理论下限是 56.7%，C/D 的「100%」不代表模型准确率。
 
 用法：
-  python scripts/evaluate.py            # 跑全部 30 条、三版
-  python scripts/evaluate.py --mode D   # 只跑 D 版
-  python scripts/evaluate.py --limit 5  # 只跑前 5 条（快速冒烟）
+  python scripts/evaluate.py                 # 跑全部 30 条、三版
+  python scripts/evaluate.py --mode D        # 只跑 D 版
+  python scripts/evaluate.py --limit 5       # 只跑前 5 条（快速冒烟）
+  python scripts/evaluate.py --out r.json    # 指定报告路径
 """
 import argparse
 import json
 import sys
 import time
+from collections import Counter
+from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from app import agent, schema_retriever, sql_tools  # noqa: E402
+from app import agent, result_check, schema_retriever, sql_tools  # noqa: E402
 from app.config import settings  # noqa: E402
+
+KIND_LABEL = {
+    "exact": "✓ 完全一致",
+    "column_permuted": "✓ 列序不同内容一致",
+    "both_empty": "○ 两边都空",
+    "rowcount_only": "✗ 行数对但内容错",
+    "mismatch": "✗ 行数/列数不同",
+    "pred_failed": "✗ 执行失败",
+    "gold_failed": "‼ gold 失败",
+}
 
 
 def load_cases() -> list[dict]:
@@ -32,58 +50,103 @@ def load_cases() -> list[dict]:
         return json.load(f)["cases"]
 
 
-def run_mode_a(question: str) -> tuple[str | None, float]:
+# ---------- 三种模式的统一返回：(pred_result, sql, latency_ms) ----------
+
+def run_mode_a(question: str) -> tuple[dict | None, str | None, float]:
     """A：裸 Prompt 直接生成 SQL。"""
     t0 = time.time()
     sql = agent.baseline_generate_sql(question, schema_context="")
+    latency = (time.time() - t0) * 1000
     if not sql:
-        return None, (time.time() - t0) * 1000
-    result = sql_tools.execute_sql(sql)
-    ok_sql = sql if result["ok"] else None
-    return ok_sql, (time.time() - t0) * 1000
+        return None, None, latency
+    return sql_tools.execute_sql(sql), sql, latency
 
 
-def run_mode_c(question: str) -> tuple[str | None, float]:
+def run_mode_c(question: str) -> tuple[dict | None, str | None, float]:
     """C：A + Schema 检索。"""
     t0 = time.time()
     ctx = schema_retriever.search_schema(question)
     sql = agent.baseline_generate_sql(question, schema_context=ctx)
+    latency = (time.time() - t0) * 1000
     if not sql:
-        return None, (time.time() - t0) * 1000
-    result = sql_tools.execute_sql(sql)
-    ok_sql = sql if result["ok"] else None
-    return ok_sql, (time.time() - t0) * 1000
+        return None, None, latency
+    return sql_tools.execute_sql(sql), sql, latency
 
 
-def run_mode_d(question: str) -> tuple[str | None, float]:
-    """D：完整 Agent（含校验 + 错误自恢复）。"""
-    t0 = time.time()
+def run_mode_d(question: str) -> tuple[dict | None, str | None, float]:
+    """D：完整 Agent（含校验 + 错误自恢复）。
+
+    直接取 agent.run 回传的结构化结果，而不是从 steps 里反解 SQL：
+    steps 记录的是模型原始入参（可能没补 LIMIT），
+    真实执行用的是校验后的 SQL，两者行数可能不同。
+    """
     out = agent.run(question)
-    ok_sql = None
-    for s in reversed(out["steps"]):
-        if s["tool"] == "execute_sql":
-            # 仅当执行成功（result_preview 以 [执行成功] 开头）才算可执行，
-            # 否则 LLM 只是调用了 execute_sql 工具，实际执行失败了
-            if s["result_preview"].startswith("[执行成功]"):
-                ok_sql = s["arguments"].get("sql")
-            break
-    return ok_sql, out["latency_ms"]
+    r = out.get("result")
+    latency = out.get("latency_ms", 0)
+    if not r:
+        return (
+            {"ok": False, "columns": [], "rows": [], "row_count": 0,
+             "error_type": "AGENT_NO_RESULT", "error": "Agent 未产出可执行结果"},
+            None,
+            latency,
+        )
+    return (
+        {"ok": True, "columns": r["columns"], "rows": r["rows"],
+         "row_count": r.get("row_count", len(r["rows"])), "error_type": None, "error": None},
+        r.get("sql"),
+        latency,
+    )
 
 
-def row_count_of(sql: str) -> int | None:
-    """执行 SQL 并返回结果行数（用于与 gold 结果行数比对）。"""
-    result = sql_tools.execute_sql(sql)
-    return result["row_count"] if result["ok"] else None
+RUNNERS = {"A": run_mode_a, "C": run_mode_c, "D": run_mode_d}
 
 
-def gold_row_count(gold_sql: str) -> int | None:
-    return row_count_of(gold_sql)
+# ---------- 汇总 ----------
+
+def _empty_bucket() -> dict:
+    return {
+        "total": 0,
+        "executable": 0,
+        "correct": 0,          # 新口径：exact + column_permuted
+        "exact": 0,
+        "column_permuted": 0,
+        "both_empty": 0,
+        "rowcount_only": 0,
+        "mismatch": 0,
+        "pred_failed": 0,
+        "gold_failed": 0,
+        "legacy_correct": 0,   # 旧口径：行数一致即算对
+        "latency": [],
+    }
+
+
+def _finalize(bucket: dict) -> dict:
+    total = bucket["total"] or 1
+    lat = bucket["latency"]
+    return {
+        "样本数": bucket["total"],
+        "可执行率": round(bucket["executable"] / total * 100, 1),
+        "准确率_EX": round(bucket["correct"] / total * 100, 1),
+        "准确率_旧口径_仅比行数": round(bucket["legacy_correct"] / total * 100, 1),
+        "口径虚高_百分点": round((bucket["legacy_correct"] - bucket["correct"]) / total * 100, 1),
+        "明细": {
+            "完全一致": bucket["exact"],
+            "列序不同内容一致": bucket["column_permuted"],
+            "两边都空": bucket["both_empty"],
+            "行数对但内容错": bucket["rowcount_only"],
+            "行数或列数不同": bucket["mismatch"],
+            "执行失败": bucket["pred_failed"],
+            "gold执行失败": bucket["gold_failed"],
+        },
+        "平均耗时ms": round(sum(lat) / len(lat), 0) if lat else 0,
+    }
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", choices=["A", "C", "D"], default=None)
     parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument("--out", default=None, help="报告路径，默认 evaluation_report.json")
     args = parser.parse_args()
 
     if not settings.llm_api_key:
@@ -95,49 +158,81 @@ def main() -> None:
         cases = cases[: args.limit]
 
     modes = ["A", "C", "D"] if not args.mode else [args.mode]
-    summary = {m: {"executable": 0, "correct": 0, "total": 0, "latency": []} for m in modes}
+    buckets = {m: _empty_bucket() for m in modes}
+    details: list[dict] = []
 
     for case in cases:
-        gold_rows = gold_row_count(case["gold_sql"])
+        gold = sql_tools.execute_sql(case["gold_sql"])
+        if not gold["ok"]:
+            print(f"‼ [{case['id']}] gold SQL 执行失败：{gold['error_type']} {gold['error']}")
         print(f"\n[{case['id']}] ({case['category']}) {case['question']}")
+        case_rec = {"id": case["id"], "category": case["category"],
+                    "question": case["question"], "gold_sql": case["gold_sql"], "modes": {}}
+
         for m in modes:
-            runner = {"A": run_mode_a, "C": run_mode_c, "D": run_mode_d}[m]
-            ok_sql, latency = runner(case["question"])
-            summary[m]["total"] += 1
-            summary[m]["latency"].append(latency)
-            if ok_sql:
-                summary[m]["executable"] += 1
-                rows = row_count_of(ok_sql)
-                # 简化口径：结果行数与 gold 一致即判对（可扩展为逐值比对）
-                if gold_rows is not None and rows == gold_rows:
-                    summary[m]["correct"] += 1
-                    verdict = "✓"
-                else:
-                    verdict = "~"
-                print(f"  {m}: 可执行 ✓  行数 {rows} (gold {gold_rows}) {verdict}  {latency:.0f}ms")
-            else:
-                print(f"  {m}: 执行失败 ✗  {latency:.0f}ms")
+            pred, sql, latency = RUNNERS[m](case["question"])
+            bucket = buckets[m]
+            bucket["total"] += 1
+            bucket["latency"].append(latency)
 
-    print("\n" + "=" * 60)
-    print("评估结果汇总")
-    print("=" * 60)
-    report = {}
+            cmp = result_check.compare_results(pred, gold)
+            kind = cmp["kind"]
+            # 可执行率只看 pred 自己跑没跑通；gold 失败属于测试集问题，不该计入
+            bucket["executable"] += 0 if kind == "pred_failed" else 1
+            bucket["correct"] += 1 if result_check.is_correct(cmp) else 0
+            if kind in bucket:
+                bucket[kind] += 1
+            # 旧口径：只要行数相等就算对（不看内容）
+            if kind not in ("pred_failed", "gold_failed") and \
+                    cmp["pred_row_count"] == cmp["gold_row_count"]:
+                bucket["legacy_correct"] += 1
+
+            print(f"  {m}: {KIND_LABEL.get(kind, kind)}  "
+                  f"行数 {cmp['pred_row_count']}/{cmp['gold_row_count']}  {latency:.0f}ms")
+            case_rec["modes"][m] = {
+                "kind": kind, "match": cmp["match"], "reason": cmp["reason"],
+                "pred_row_count": cmp["pred_row_count"],
+                "gold_row_count": cmp["gold_row_count"],
+                "sql": sql, "latency_ms": round(latency),
+                "pred_rows": (pred or {}).get("rows"),
+            }
+        details.append(case_rec)
+
+    summary = {m: _finalize(b) for m, b in buckets.items()}
+
+    print("\n" + "=" * 64)
+    print("评估结果汇总（口径：结果集逐值比对）")
+    print("=" * 64)
     for m, s in summary.items():
-        exec_rate = s["executable"] / s["total"] * 100
-        acc = s["correct"] / s["total"] * 100
-        avg_latency = sum(s["latency"]) / len(s["latency"]) if s["latency"] else 0
-        report[m] = {
-            "可执行率": round(exec_rate, 1),
-            "准确率(行数一致)": round(acc, 1),
-            "平均耗时ms": round(avg_latency, 0),
-        }
-        print(f"  版本 {m}: 可执行率 {exec_rate:.1f}% | 准确率 {acc:.1f}% | 平均耗时 {avg_latency:.0f}ms")
+        print(f"  版本 {m}: 可执行 {s['可执行率']}% | 准确率(EX) {s['准确率_EX']}% "
+              f"| 旧口径 {s['准确率_旧口径_仅比行数']}% "
+              f"（虚高 {s['口径虚高_百分点']}pt）| 平均耗时 {s['平均耗时ms']:.0f}ms")
+        d = s["明细"]
+        print(f"         完全一致 {d['完全一致']} | 列序不同 {d['列序不同内容一致']} "
+              f"| 行数对内容错 {d['行数对但内容错']} | 行/列不同 {d['行数或列数不同']} "
+              f"| 执行失败 {d['执行失败']}")
 
-    out_path = ROOT / "evaluation_report.json"
-    out_path.write_text(
-        json.dumps({"modes": report, "case_count": len(cases)}, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    print("\n  错误类型分布（所有版本合计）:")
+    dist = Counter()
+    for rec in details:
+        for mm in rec["modes"].values():
+            dist[mm["kind"]] += 1
+    for kind, cnt in dist.most_common():
+        print(f"    {kind}: {cnt}")
+
+    out_path = Path(args.out) if args.out else ROOT / "evaluation_report.json"
+    payload = {
+        "meta": {
+            "generated_at": datetime.now().isoformat(timespec="seconds"),
+            "model": settings.llm_model,
+            "case_count": len(cases),
+            "modes": modes,
+            "metric": "execution accuracy (row-set compare, order-insensitive, tol=1e-6)",
+        },
+        "modes": summary,
+        "cases": details,
+    }
+    out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"\n报告已保存: {out_path}")
 
 
