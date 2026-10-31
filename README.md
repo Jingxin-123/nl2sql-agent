@@ -317,19 +317,8 @@ nl2sql-agent/
 ├── tests/
 │   ├── conftest.py
 │   ├── test_set.json        # 30 条评估集（simple 10 / join 8 / agg 7 / time 5），按 nl2sql_shop 重写
-│   ├── test_retrieval.py    # Schema 检索：同义词 / JOIN 闭包 / 锚定表
-│   ├── test_schema_kb.py    # DDL 知识库：抽取 / 切片 / 闭包
-│   ├── test_sql_tools.py    # AST 白名单 + 错误分类 + 结果序列化
-│   ├── test_result_check.py # 逐值比对 + 无 gold 启发式自检
-│   ├── test_agent_smoke.py  # Agent 编排（mock LLM）
-│   ├── test_fast_path.py    # 单表快速路径与回退
-│   ├── test_multiturn.py    # 多轮会话 + prev_sql 注入
-│   ├── test_cache.py        # 缓存归一化与降级
-│   ├── test_auth.py         # JWT 签发 / 过期 / 篡改
-│   ├── test_session.py      # 会话生命周期
-│   ├── test_rewrite.py      # 指代消解
-│   ├── test_chart.py        # 图表判定
-│   └── test_examples.py     # 指标口径回归（销售额/销量等易混口径）
+│   └── test_*.py            # 检索 / 知识库 / SQL 校验 / 结果判定 / 编排 / 快速路径 / 多轮 /
+│                            # 语义层 / 原子工具 / 计划 / 多步 / 失败分类 / 缓存 / 鉴权 / 会话 / 图表
 ├── scripts/
 │   ├── import_online_retail.py  # 灌入 UCI Online Retail II → 12 表
 │   ├── build_schema_kb.py   # 重建 data/schema_kb.json
