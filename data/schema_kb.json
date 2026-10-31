@@ -1,0 +1,485 @@
+{
+  "version": 1,
+  "generated_at": "2026-10-31T15:11:23",
+  "db_name": "nl2sql_demo",
+  "tables": {
+    "category": {
+      "comment": "商品类目表",
+      "engine": "InnoDB",
+      "row_count": 5,
+      "row_count_estimated": true,
+      "columns": [
+        {
+          "name": "id",
+          "type": "int unsigned",
+          "data_type": "int",
+          "nullable": false,
+          "key": "PRI",
+          "default": null,
+          "comment": "类目ID",
+          "enums": null
+        },
+        {
+          "name": "name",
+          "type": "varchar(64)",
+          "data_type": "varchar",
+          "nullable": false,
+          "key": "",
+          "default": null,
+          "comment": "类目名称",
+          "enums": null
+        }
+      ],
+      "indexes": [
+        {
+          "name": "PRIMARY",
+          "unique": true,
+          "columns": [
+            "id"
+          ]
+        }
+      ],
+      "foreign_keys": []
+    },
+    "order_item": {
+      "comment": "订单明细表",
+      "engine": "InnoDB",
+      "row_count": 500,
+      "row_count_estimated": true,
+      "columns": [
+        {
+          "name": "id",
+          "type": "int unsigned",
+          "data_type": "int",
+          "nullable": false,
+          "key": "PRI",
+          "default": null,
+          "comment": "明细ID",
+          "enums": null
+        },
+        {
+          "name": "order_id",
+          "type": "int unsigned",
+          "data_type": "int",
+          "nullable": false,
+          "key": "MUL",
+          "default": null,
+          "comment": "订单ID",
+          "enums": null
+        },
+        {
+          "name": "product_id",
+          "type": "int unsigned",
+          "data_type": "int",
+          "nullable": false,
+          "key": "MUL",
+          "default": null,
+          "comment": "商品ID",
+          "enums": null
+        },
+        {
+          "name": "quantity",
+          "type": "int unsigned",
+          "data_type": "int",
+          "nullable": false,
+          "key": "",
+          "default": "1",
+          "comment": "数量",
+          "enums": null
+        },
+        {
+          "name": "amount",
+          "type": "decimal(12,2)",
+          "data_type": "decimal",
+          "nullable": false,
+          "key": "",
+          "default": null,
+          "comment": "明细金额",
+          "enums": null
+        }
+      ],
+      "indexes": [
+        {
+          "name": "idx_order",
+          "unique": false,
+          "columns": [
+            "order_id"
+          ]
+        },
+        {
+          "name": "idx_product",
+          "unique": false,
+          "columns": [
+            "product_id"
+          ]
+        },
+        {
+          "name": "PRIMARY",
+          "unique": true,
+          "columns": [
+            "id"
+          ]
+        }
+      ],
+      "foreign_keys": [
+        {
+          "table": "order_item",
+          "column": "product_id",
+          "ref_table": "product",
+          "ref_column": "id",
+          "constraint": null,
+          "source": "naming"
+        }
+      ]
+    },
+    "orders": {
+      "comment": "订单表",
+      "engine": "InnoDB",
+      "row_count": 500,
+      "row_count_estimated": true,
+      "columns": [
+        {
+          "name": "id",
+          "type": "int unsigned",
+          "data_type": "int",
+          "nullable": false,
+          "key": "PRI",
+          "default": null,
+          "comment": "订单ID",
+          "enums": null
+        },
+        {
+          "name": "user_id",
+          "type": "int unsigned",
+          "data_type": "int",
+          "nullable": false,
+          "key": "MUL",
+          "default": null,
+          "comment": "用户ID",
+          "enums": null
+        },
+        {
+          "name": "product_id",
+          "type": "int unsigned",
+          "data_type": "int",
+          "nullable": false,
+          "key": "MUL",
+          "default": null,
+          "comment": "商品ID",
+          "enums": null
+        },
+        {
+          "name": "amount",
+          "type": "decimal(12,2)",
+          "data_type": "decimal",
+          "nullable": false,
+          "key": "",
+          "default": null,
+          "comment": "订单金额",
+          "enums": null
+        },
+        {
+          "name": "status",
+          "type": "varchar(16)",
+          "data_type": "varchar",
+          "nullable": false,
+          "key": "MUL",
+          "default": "paid",
+          "comment": "状态: paid/refunded",
+          "enums": [
+            "paid",
+            "refunded"
+          ]
+        },
+        {
+          "name": "order_time",
+          "type": "datetime",
+          "data_type": "datetime",
+          "nullable": false,
+          "key": "MUL",
+          "default": null,
+          "comment": "下单时间",
+          "enums": null
+        }
+      ],
+      "indexes": [
+        {
+          "name": "idx_order_time",
+          "unique": false,
+          "columns": [
+            "order_time"
+          ]
+        },
+        {
+          "name": "idx_product",
+          "unique": false,
+          "columns": [
+            "product_id"
+          ]
+        },
+        {
+          "name": "idx_status",
+          "unique": false,
+          "columns": [
+            "status"
+          ]
+        },
+        {
+          "name": "idx_user",
+          "unique": false,
+          "columns": [
+            "user_id"
+          ]
+        },
+        {
+          "name": "PRIMARY",
+          "unique": true,
+          "columns": [
+            "id"
+          ]
+        }
+      ],
+      "foreign_keys": [
+        {
+          "table": "orders",
+          "column": "user_id",
+          "ref_table": "user",
+          "ref_column": "id",
+          "constraint": null,
+          "source": "naming"
+        },
+        {
+          "table": "orders",
+          "column": "product_id",
+          "ref_table": "product",
+          "ref_column": "id",
+          "constraint": null,
+          "source": "naming"
+        }
+      ]
+    },
+    "product": {
+      "comment": "商品表",
+      "engine": "InnoDB",
+      "row_count": 50,
+      "row_count_estimated": true,
+      "columns": [
+        {
+          "name": "id",
+          "type": "int unsigned",
+          "data_type": "int",
+          "nullable": false,
+          "key": "PRI",
+          "default": null,
+          "comment": "商品ID",
+          "enums": null
+        },
+        {
+          "name": "name",
+          "type": "varchar(128)",
+          "data_type": "varchar",
+          "nullable": false,
+          "key": "",
+          "default": null,
+          "comment": "商品名称",
+          "enums": null
+        },
+        {
+          "name": "category_id",
+          "type": "int unsigned",
+          "data_type": "int",
+          "nullable": false,
+          "key": "MUL",
+          "default": null,
+          "comment": "类目ID",
+          "enums": null
+        },
+        {
+          "name": "price",
+          "type": "decimal(10,2)",
+          "data_type": "decimal",
+          "nullable": false,
+          "key": "MUL",
+          "default": null,
+          "comment": "价格",
+          "enums": null
+        },
+        {
+          "name": "on_sale_time",
+          "type": "datetime",
+          "data_type": "datetime",
+          "nullable": false,
+          "key": "",
+          "default": null,
+          "comment": "上架时间",
+          "enums": null
+        }
+      ],
+      "indexes": [
+        {
+          "name": "idx_category",
+          "unique": false,
+          "columns": [
+            "category_id"
+          ]
+        },
+        {
+          "name": "idx_price",
+          "unique": false,
+          "columns": [
+            "price"
+          ]
+        },
+        {
+          "name": "PRIMARY",
+          "unique": true,
+          "columns": [
+            "id"
+          ]
+        }
+      ],
+      "foreign_keys": [
+        {
+          "table": "product",
+          "column": "category_id",
+          "ref_table": "category",
+          "ref_column": "id",
+          "constraint": null,
+          "source": "naming"
+        }
+      ]
+    },
+    "user": {
+      "comment": "用户表",
+      "engine": "InnoDB",
+      "row_count": 100,
+      "row_count_estimated": true,
+      "columns": [
+        {
+          "name": "id",
+          "type": "int unsigned",
+          "data_type": "int",
+          "nullable": false,
+          "key": "PRI",
+          "default": null,
+          "comment": "用户ID",
+          "enums": null
+        },
+        {
+          "name": "name",
+          "type": "varchar(64)",
+          "data_type": "varchar",
+          "nullable": false,
+          "key": "",
+          "default": null,
+          "comment": "用户姓名",
+          "enums": null
+        },
+        {
+          "name": "gender",
+          "type": "varchar(8)",
+          "data_type": "varchar",
+          "nullable": false,
+          "key": "",
+          "default": "男",
+          "comment": "性别",
+          "enums": [
+            "女",
+            "男"
+          ]
+        },
+        {
+          "name": "city",
+          "type": "varchar(32)",
+          "data_type": "varchar",
+          "nullable": false,
+          "key": "MUL",
+          "default": null,
+          "comment": "城市",
+          "enums": [
+            "上海",
+            "北京",
+            "广州",
+            "杭州",
+            "深圳"
+          ]
+        },
+        {
+          "name": "register_time",
+          "type": "datetime",
+          "data_type": "datetime",
+          "nullable": false,
+          "key": "MUL",
+          "default": null,
+          "comment": "注册时间",
+          "enums": null
+        }
+      ],
+      "indexes": [
+        {
+          "name": "idx_city",
+          "unique": false,
+          "columns": [
+            "city"
+          ]
+        },
+        {
+          "name": "idx_register_time",
+          "unique": false,
+          "columns": [
+            "register_time"
+          ]
+        },
+        {
+          "name": "PRIMARY",
+          "unique": true,
+          "columns": [
+            "id"
+          ]
+        }
+      ],
+      "foreign_keys": []
+    }
+  },
+  "relations": [
+    {
+      "table": "order_item",
+      "column": "product_id",
+      "ref_table": "product",
+      "ref_column": "id",
+      "constraint": null,
+      "source": "naming"
+    },
+    {
+      "table": "orders",
+      "column": "user_id",
+      "ref_table": "user",
+      "ref_column": "id",
+      "constraint": null,
+      "source": "naming"
+    },
+    {
+      "table": "orders",
+      "column": "product_id",
+      "ref_table": "product",
+      "ref_column": "id",
+      "constraint": null,
+      "source": "naming"
+    },
+    {
+      "table": "product",
+      "column": "category_id",
+      "ref_table": "category",
+      "ref_column": "id",
+      "constraint": null,
+      "source": "naming"
+    }
+  ],
+  "stats": {
+    "table_count": 5,
+    "column_count": 23,
+    "relation_count": 4,
+    "enum_sampled_columns": 3
+  },
+  "fingerprint": "51cf0c90917d"
+}
