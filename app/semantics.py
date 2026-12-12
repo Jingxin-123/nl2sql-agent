@@ -389,7 +389,7 @@ def _llm_parse(question: str) -> dict | None:
                                 question=question)
     try:
         resp = chat(messages=[{"role": "user", "content": prompt}],
-                    temperature=0, max_tokens=200, reasoning_effort="minimal")
+                    temperature=0, max_tokens=200, reasoning_effort="low")
         raw = (resp.choices[0].message.content or "").strip()
     except Exception:
         return None

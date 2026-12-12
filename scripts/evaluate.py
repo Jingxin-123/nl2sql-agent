@@ -76,6 +76,21 @@ def run_mode_c(question: str) -> tuple[dict | None, str | None, float]:
     return sql_tools.execute_sql(sql), sql, latency
 
 
+def run_mode_f(question: str) -> tuple[dict | None, str | None, float]:
+    """F：全量 Schema（12 张表整份塞入），与 C 只差「全量 vs 检索」一个变量。
+
+    用 format_schema_for_prompt() 渲染：与 C 同样走知识库渲染（表注释、行数、
+    枚举取值都带），保证两者表结构信息质量一致，差异只来自「塞多少张表」。
+    """
+    t0 = time.time()
+    ctx = schema_retriever.format_schema_for_prompt()
+    sql = agent.baseline_generate_sql(question, schema_context=ctx)
+    latency = (time.time() - t0) * 1000
+    if not sql:
+        return None, None, latency
+    return sql_tools.execute_sql(sql), sql, latency
+
+
 def _agent_result(out: dict) -> tuple[dict | None, str | None, float]:
     """把 agent.run 的返回值转成评估用的 (结果, SQL, 耗时)。
 
@@ -134,7 +149,7 @@ def run_mode_p(question: str) -> tuple[dict | None, str | None, float]:
     return _agent_result(out)
 
 
-RUNNERS = {"A": run_mode_a, "C": run_mode_c, "D": run_mode_d, "P": run_mode_p}
+RUNNERS = {"A": run_mode_a, "C": run_mode_c, "F": run_mode_f, "D": run_mode_d, "P": run_mode_p}
 
 
 # ---------- 汇总 ----------
@@ -184,8 +199,9 @@ def _finalize(bucket: dict) -> dict:
     }
 
 
-def _payload(cases: list[dict], modes: list[str], buckets: dict, details: list[dict]) -> dict:
-    return {
+def _payload(cases: list[dict], modes: list[str], buckets: dict, details: list[dict],
+             tier_buckets: dict | None = None) -> dict:
+    payload = {
         "meta": {
             "generated_at": datetime.now().isoformat(timespec="seconds"),
             "model": settings.llm_model,
@@ -196,6 +212,12 @@ def _payload(cases: list[dict], modes: list[str], buckets: dict, details: list[d
         "modes": {m: _finalize(b) for m, b in buckets.items()},
         "cases": details,
     }
+    if tier_buckets:
+        payload["tiers"] = {
+            m: {t: _finalize(b) for t, b in tier_buckets[m].items()}
+            for m in modes
+        }
+    return payload
 
 
 def _save(path: Path, payload: dict) -> None:
@@ -212,8 +234,9 @@ def _save(path: Path, payload: dict) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--mode", choices=["A", "C", "D", "P"], default=None)
+    parser.add_argument("--mode", choices=["A", "C", "F", "D", "P"], default=None)
     parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument("--offset", type=int, default=0, help="跳过前 N 条（默认 0），用于补跑剩余样本")
     parser.add_argument("--out", default=None, help="报告路径，默认 evaluation_report.json")
     args = parser.parse_args()
 
@@ -222,11 +245,15 @@ def main() -> None:
         return
 
     cases = load_cases()
+    if args.offset:
+        cases = cases[args.offset:]
     if args.limit:
         cases = cases[: args.limit]
 
     modes = ["A", "C", "D"] if not args.mode else [args.mode]
     buckets = {m: _empty_bucket() for m in modes}
+    # 分层 bucket：{mode: {difficulty: bucket}}，用于按 easy/medium/hard 分别报准确率
+    tier_buckets = {m: {} for m in modes}
     details: list[dict] = []
     out_path = Path(args.out) if args.out else ROOT / "evaluation_report.json"
 
@@ -234,15 +261,20 @@ def main() -> None:
         gold = sql_tools.execute_sql(case["gold_sql"])
         if not gold["ok"]:
             print(f"‼ [{case['id']}] gold SQL 执行失败：{gold['error_type']} {gold['error']}")
-        print(f"\n[{case['id']}] ({case['category']}) {case['question']}")
+        diff = case.get("difficulty", "unknown")
+        print(f"\n[{case['id']}] ({case['category']}/{diff}) {case['question']}")
         case_rec = {"id": case["id"], "category": case["category"],
+                    "difficulty": diff,
                     "question": case["question"], "gold_sql": case["gold_sql"], "modes": {}}
 
         for m in modes:
             pred, sql, latency = RUNNERS[m](case["question"])
             bucket = buckets[m]
+            tbucket = tier_buckets[m].setdefault(diff, _empty_bucket())
             bucket["total"] += 1
             bucket["latency"].append(latency)
+            tbucket["total"] += 1
+            tbucket["latency"].append(latency)
 
             cmp = result_check.compare_results(pred, gold)
             kind = cmp["kind"]
@@ -250,12 +282,18 @@ def main() -> None:
             bucket["executable"] += 0 if kind == "pred_failed" else 1
             bucket["correct"] += 1 if result_check.is_correct(cmp) else 0
             bucket["loose_correct"] += 1 if result_check.is_correct_loose(cmp) else 0
+            tbucket["executable"] += 0 if kind == "pred_failed" else 1
+            tbucket["correct"] += 1 if result_check.is_correct(cmp) else 0
+            tbucket["loose_correct"] += 1 if result_check.is_correct_loose(cmp) else 0
             if kind in bucket:
                 bucket[kind] += 1
+            if kind in tbucket:
+                tbucket[kind] += 1
             # 旧口径：只要行数相等就算对（不看内容）
             if kind not in ("pred_failed", "gold_failed") and \
                     cmp["pred_row_count"] == cmp["gold_row_count"]:
                 bucket["legacy_correct"] += 1
+                tbucket["legacy_correct"] += 1
 
             print(f"  {m}: {KIND_LABEL.get(kind, kind)}  "
                   f"行数 {cmp['pred_row_count']}/{cmp['gold_row_count']}  {latency:.0f}ms")
@@ -268,7 +306,7 @@ def main() -> None:
             }
         details.append(case_rec)
         # 增量落盘：全量一轮要一小时以上，中途崩溃或超时不该把已有结果全丢掉
-        _save(out_path, _payload(cases, modes, buckets, details))
+        _save(out_path, _payload(cases, modes, buckets, details, tier_buckets))
 
     out_path = Path(args.out) if args.out else ROOT / "evaluation_report.json"
 
@@ -287,6 +325,22 @@ def main() -> None:
               f"| 多给列 {d['多给列取值全对']} | 少给列 {d['少给列取值全对']} "
               f"| 行数对内容错 {d['行数对但内容错']} | 行/列不同 {d['行数或列数不同']} "
               f"| 执行失败 {d['执行失败']}")
+
+    # 分层准确率：按 difficulty 分别报，样本量小的时候单看总数没意义
+    print("\n" + "-" * 64)
+    print("分层准确率（按 difficulty，口径同主口径：结果集逐值一致）")
+    print("-" * 64)
+    tier_order = ["easy", "medium", "hard"]
+    for m in modes:
+        print(f"  版本 {m}:")
+        for t in tier_order:
+            tb = tier_buckets[m].get(t)
+            if not tb:
+                continue
+            s = _finalize(tb)
+            print(f"    {t:6s} 样本 {s['样本数']:2d} | 准确率(EX) {s['准确率_EX']:5.1f}% "
+                  f"| 宽松 {s['准确率_EX_宽松']:5.1f}% | 可执行 {s['可执行率']:5.1f}% "
+                  f"| 平均耗时 {s['平均耗时ms']:.0f}ms")
 
     # 计划质量：可执行率/准确率都看不出「计划本身合不合理」，单独报一行
     if "P" in modes and (PLAN_STATS["planned"] or PLAN_STATS["fallback"]):
@@ -308,7 +362,7 @@ def main() -> None:
         print(f"    {kind}: {cnt}")
 
     out_path = Path(args.out) if args.out else ROOT / "evaluation_report.json"
-    _save(out_path, _payload(cases, modes, buckets, details))
+    _save(out_path, _payload(cases, modes, buckets, details, tier_buckets))
     print(f"\n报告已保存: {out_path}")
 
 

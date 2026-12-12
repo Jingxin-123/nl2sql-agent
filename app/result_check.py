@@ -27,6 +27,12 @@ from typing import Any, Iterable
 # 数值比较的相对容差：SUM/AVG 在不同执行计划下末位可能不同
 NUM_TOL = 1e-6
 
+# 档位 A：数值在四舍五入到 2 位小数后相等即算相等。
+# 动机：模型常用 ROUND(x, 2) 处理 AVG/比率，而 gold 未四舍五入（如 6.307156 vs 6.31），
+# 这是「精度处理差异」而非「算错」。round(,2) 只容忍 <0.005 的绝对误差，
+# 不会把 SUM 算错导致的差异（通常远大于 0.005）误判为正确。
+ROUND_TOL_DECIMALS = 2
+
 # 允许尝试列置换的最大列数（6! = 720，再多就没意义了）
 MAX_PERMUTE_COLS = 6
 
@@ -65,6 +71,10 @@ def _value_equal(a: tuple[str, Any], b: tuple[str, Any], tol: float) -> bool:
     if tag_a == "num" and tag_b == "num":
         if val_a is None or val_b is None:
             return val_a == val_b
+        # 档位 A：四舍五入到 2 位后相等即算相等（ROUND 精度差异，非算错）
+        if round(val_a, ROUND_TOL_DECIMALS) == round(val_b, ROUND_TOL_DECIMALS):
+            return True
+        # 相对容差：继续容忍浮点末位误差（0.1+0.2 场景）
         return abs(val_a - val_b) <= tol * max(1.0, abs(val_a), abs(val_b))
     return tag_a == tag_b and val_a == val_b
 
@@ -145,12 +155,25 @@ def _column_signature(matrix: list[tuple], idx: int) -> tuple:
     return tuple(sorted((Counter(row[idx] for row in matrix)).items(), key=lambda kv: repr(kv[0])))
 
 
-def _align_by_values(pred_m: list[tuple], gold_m: list[tuple]) -> tuple[list[int], list[int]] | None:
-    """按列取值签名，把 gold 的每一列对齐到 pred 的一列。
+def _column_tolerant_equal(pred_m: list[tuple], pi: int, gold_m: list[tuple], gj: int, tol: float) -> bool:
+    """两列在容差（含 ROUND 档位）意义下是否逐值等价。
+
+    行数必须相同，且每行的对应单元 _value_equal 都成立才算等价。
+    这是 _align_by_values 的模糊对齐依据：模型常对数值做 ROUND，
+    导致精确签名对不上，但取值在业务上其实是同一列。
+    """
+    if len(pred_m) != len(gold_m):
+        return False
+    return all(_value_equal(pred_m[r][pi], gold_m[r][gj], tol) for r in range(len(pred_m)))
+
+
+def _align_by_values(pred_m: list[tuple], gold_m: list[tuple], tol: float = NUM_TOL) -> tuple[list[int], list[int]] | None:
+    """按列取值签名（精确优先，容差兜底）把 gold 的每一列对齐到 pred 的一列。
 
     返回 (gold 列下标顺序, 对应的 pred 列下标)，对齐不上返回 None。
     动机：模型经常多给一个 id、少给一列、或把 cnt 写成 order_count，
     取值全对却被判错。列名不可靠时，取值是唯一可靠的锚点。
+    精确签名对齐不上的列，退而用容差逐值等价对齐（覆盖 ROUND 精度差异）。
     """
     n_pred = len(pred_m[0]) if pred_m else 0
     n_gold = len(gold_m[0]) if gold_m else 0
@@ -163,6 +186,12 @@ def _align_by_values(pred_m: list[tuple], gold_m: list[tuple]) -> tuple[list[int
     for j in range(n_gold):
         sig = _column_signature(gold_m, j)
         hit = next((i for i, s in enumerate(pred_sigs) if i not in used and s == sig), None)
+        if hit is None:
+            # 精确签名对不上（通常是 ROUND 精度差异），退而用容差逐值等价
+            hit = next(
+                (i for i in range(n_pred) if i not in used and _column_tolerant_equal(pred_m, i, gold_m, j, tol)),
+                None,
+            )
         if hit is None:
             return None
         used.add(hit)
@@ -249,13 +278,13 @@ def compare_results(
     # 严格口径不认这两种，但必须与「算错」分开统计——30 条实测里 6 条错误
     # 属于这类，混在一起会把准确率压低 20pt，掩盖真正的问题。
     if n_cols_pred > n_cols_gold:
-        aligned = _align_by_values(pred_m, gold_m)
+        aligned = _align_by_values(pred_m, gold_m, tol)
         if aligned and _multiset_equal(_project(pred_m, aligned[1]), gold_m, tol):
             extra = n_cols_pred - n_cols_gold
             return {**base, "match": False, "kind": "column_superset",
                     "reason": f"多给了 {extra} 列，gold 的列取值全对"}
     else:
-        aligned = _align_by_values(gold_m, pred_m)
+        aligned = _align_by_values(gold_m, pred_m, tol)
         if aligned and _multiset_equal(pred_m, _project(gold_m, aligned[1]), tol):
             missing = n_cols_gold - n_cols_pred
             return {**base, "match": False, "kind": "column_subset",

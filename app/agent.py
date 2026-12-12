@@ -27,6 +27,7 @@ execute_sql 内部先做 AST 白名单校验再执行（sql_tools.execute_sql �
 实际校验在执行时还会再跑一次，等于白付一整轮往返的 token。
 """
 import json
+import logging
 import re
 import time
 from typing import Any
@@ -37,7 +38,16 @@ from app import repair as repair_mod
 from app import result_check
 from app import schema_retriever, schema_tools, semantics, sql_tools
 from app.config import settings
-from app.llm import chat, count_tokens
+from app.llm import (
+    chat,
+    count_tokens,
+    count_tokens_responses,
+    create_prefix_cache,
+    extract_turn,
+    responses_turn,
+)
+
+logger = logging.getLogger(__name__)
 
 SYSTEM_PROMPT = """你是一个「数据分析助手」，帮助业务人员用自然语言查询 MySQL 数据库。
 
@@ -52,6 +62,8 @@ SYSTEM_PROMPT = """你是一个「数据分析助手」，帮助业务人员用�
    工具结果里出现 [失败分类] 时先按它的结论走；出现 [重规划补充检索] 说明
    缺的结构已经补好，直接据此重写 SQL
 7. 拿到结果后用自然语言给业务人员总结结论
+8. 同一条 SQL 绝不执行第二次；结果已经能回答问题就直接总结，
+   不要为了「再确认一下」重跑一遍——每次执行都是一整轮往返
 
 如果上下文里出现 [子查询 …]（计划阶段已经跑过的探路查询）：
 - 把它们当作已知事实，不要重复查一遍
@@ -255,10 +267,10 @@ def _call_generate_sql(question: str, schema_context: str,
    "是谁/是哪个"→ LIMIT 1）。不要写 LIMIT 1000 之类的安全上限——
    校验层会自动给无 LIMIT 的查询补上限，你写上限只会丢掉语义上的 Top-N
 """
-    # minimal：把问题+表结构拼成一条 SELECT 属于检索与拼装，不是推理任务。
-    # 默认档在这里会白烧 3,000+ 输出 token（实测），且生成的 SQL 与 minimal 档一致
+    # low：把问题+表结构拼成一条 SELECT 属于检索与拼装，不是推理任务。
+    # 默认档在这里会白烧 3,000+ 输出 token（实测），且生成的 SQL 与 low 档一致
     resp = chat(messages=[{"role": "user", "content": prompt}], temperature=0.1,
-                reasoning_effort="minimal")
+                reasoning_effort="low")
     sql = (resp.choices[0].message.content or "").strip()
     if sql.startswith("```"):
         lines = sql.splitlines()
@@ -396,6 +408,15 @@ def _apply_critique(question: str, sql: str, raw: dict, out: str) -> tuple[str, 
     if not crit["suspicious"]:
         return out, None
     return out + "\n\n" + crit["hint"], crit
+
+
+def _norm_sql(sql: str) -> str:
+    """把 SQL 归一成去重用的键：只忽略大小写、空白与首尾分号。
+
+    刻意不做语义等价判断（那要过 AST）。去重只处理「一模一样的重跑」这一种
+    浪费；把「加了 LIMIT 的同一句」也算重复，会误杀真正的修正。
+    """
+    return " ".join(str(sql or "").strip().rstrip(";").lower().split())
 
 
 # ---------- 单表快速路径 ----------
@@ -596,7 +617,7 @@ def _make_plan(question: str, prev_sql: str | None = None, spec=None
                ) -> tuple[planner_mod.Plan | None, float, dict, str]:
     """一次 LLM 调用产出结构化计划，返回 (计划, 耗时ms, usage, 错误原因)。
 
-    这里与执行步用不同的思考档：执行步只是「选个工具」，minimal 就够；
+    这里与执行步用不同的思考档：执行步只是「选个工具」，low 就够；
     规划要判断「这个问题需要看哪几张表、要不要先探一下数据」，是整个链路里
     唯一真正需要推理的地方，所以单独放开到 high（这也是 S2 相对 S1 唯一改变的
     模型侧参数）。S4 加了 query_sql 之后这一步的推理负担更重了，但档位不变：
@@ -828,6 +849,191 @@ def run(question: str, debug: bool = False,
     return _run_agent(question, history, prev_sql, spec=spec)
 
 
+# ---------------------------------------------------------------- 轮次执行器
+#
+# 主循环只关心「这一步模型要调哪个工具」，不关心消息怎么序列化。
+# 两种 API 的差异全部收敛到这里：
+#   _ChatRunner      —— Chat API，自己往 messages 里追加 assistant/tool 消息
+#   _ResponsesRunner —— Responses API，链式引用上一轮，历史交给服务端
+#
+# Responses 分支用链式 previous_response_id 的直接原因就是 token：每轮指回
+# 同一条前缀时，客户端必须把累积的历史全量重发，第 6 轮要把前 5 轮再传一遍。
+# 链式之后每轮只发增量，历史由服务端接。代价是历史不能再裁剪——这个取舍
+# 在 _ResponsesRunner 的 docstring 里写明了。
+
+_prefix_cache_id: str | None = None
+_prefix_cache_failed = False
+
+
+def _reset_prefix_cache() -> None:
+    """缓存失效时清标记，下次请求重建。"""
+    global _prefix_cache_id, _prefix_cache_failed
+    _prefix_cache_id = None
+    _prefix_cache_failed = False
+
+
+def _get_prefix_cache() -> str | None:
+    """懒创建前缀缓存，进程内复用。
+
+    失败只记一次标记：之后所有查询直接走 Chat，不再每次多付一次失败往返。
+    缓存真过期了由 _ResponsesRunner.step 清标记重建。
+    """
+    global _prefix_cache_id, _prefix_cache_failed
+    if _prefix_cache_id:
+        return _prefix_cache_id
+    if _prefix_cache_failed:
+        return None
+    _prefix_cache_id = create_prefix_cache(SYSTEM_PROMPT, TOOLS)
+    if _prefix_cache_id is None:
+        _prefix_cache_failed = True
+    return _prefix_cache_id
+
+
+def _messages_to_items(messages: list[dict], skip_system: bool = False) -> list[dict]:
+    """把循环前拼好的 messages 转成 Responses 的 input items。
+
+    只含 system / user / assistant 文本；工具消息由 _ResponsesRunner 追加。
+
+    skip_system：前缀缓存里已经存了 SYSTEM_PROMPT，这里必须跳过第一条，
+    否则同一段 1.2k 的系统提示会在每一轮里被重复发送两次。
+    """
+    items: list[dict] = []
+    for idx, m in enumerate(messages):
+        content = m.get("content") or ""
+        role = m.get("role")
+        if skip_system and idx == 0 and role == "system":
+            continue
+        if content and role in ("system", "user", "assistant"):
+            items.append({"role": role, "content": content})
+    return items
+
+
+class _ChatRunner:
+    """Chat API：无状态，每轮重发全部 messages。"""
+
+    def __init__(self, messages: list[dict]):
+        self.messages = messages
+
+    def step(self) -> tuple[list[dict], str, dict]:
+        # low：每轮只是「选一个工具」或「复述结论」，默认档会为选工具
+        # 思考上千 token。需要真规划的那一步（S2 planner）单独放开，不在这里调
+        resp = chat(messages=self.messages, tools=TOOLS, reasoning_effort="low")
+        message = resp.choices[0].message
+        calls = [
+            {"id": c.id, "name": c.function.name,
+             "arguments": c.function.arguments or "{}"}
+            for c in (message.tool_calls or [])
+        ]
+        return calls, (message.content or ""), count_tokens(resp)
+
+    def add_tool_result(self, call_id: str, name: str,
+                        arguments: str, output: str) -> None:
+        self.messages.append({
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{"id": call_id, "type": "function",
+                            "function": {"name": name, "arguments": arguments}}],
+        })
+        self.messages.append(
+            {"role": "tool", "tool_call_id": call_id, "content": output}
+        )
+
+
+class _ResponsesRunner:
+    """前缀缓存 + 链式引用：历史留在服务端，客户端每轮只发增量。
+
+    与旧实现的区别在 previous_response_id 指哪：
+    - 旧：每轮都指回同一段固定前缀，于是历史只能由客户端累积在 items 里
+      每轮全量重发——第 6 轮要把前 5 轮的工具结果再传一遍，token 随轮数
+      近似平方增长（实测 6 次执行 = 34240 tokens）；
+    - 新：第 1 轮指前缀，之后每轮指回**上一轮的 response**，服务端自己把
+      历史接起来，客户端只发这一轮新增的 function_call / 输出。
+
+    代价是历史交给服务端后不能再裁剪（旧注释担心的「失败 SQL 留在上下文」）。
+    这里接受它：失败 SQL 和报错本来就是工具结果的一部分，模型要修它就必须
+    看见它；真正要防的是把错的当结论，那由 SYSTEM_PROMPT 的规则和结果自检管。
+
+    任何一次调用失败（缓存过期、链路失效）都就地降级到 _ChatRunner，
+    整次查询不会因为「优化项坏了」而失败。
+    """
+
+    def __init__(self, prefix_id: str, items: list[dict],
+                 messages: list[dict] | None = None):
+        self.prefix_id = prefix_id
+        # 本轮该指回去的 response id：首轮是前缀，之后是上一轮
+        self._prev_id = prefix_id
+        # 本轮要发的新增内容；每轮 step 后清空
+        self._delta = items
+        # 与 ChatRunner 同步维护的一份消息，只在降级时用到
+        self.messages = messages if messages is not None else []
+        self._last_text = ""
+        # call_id -> 上一轮返回的 function_call item。
+        # 必须原样回传：没有它，function_call_output 就是孤儿，模型对不上号
+        self._pending: dict[str, dict] = {}
+        self._chat: _ChatRunner | None = None
+
+    def step(self) -> tuple[list[dict], str, dict]:
+        if self._chat is not None:
+            return self._chat.step()
+        try:
+            resp = responses_turn(self._prev_id, self._delta)
+        except Exception as e:  # noqa: BLE001 - 降级路径，不区分异常类型
+            logger.warning(
+                "Responses 链路失败，本次查询余下轮次回落 Chat API"
+                "（前缀可能已过期）: %s", e
+            )
+            _reset_prefix_cache()
+            self._chat = _ChatRunner(self.messages)
+            return self._chat.step()
+        calls, text = extract_turn(resp)
+        self._last_text = text
+        self._pending = {
+            c["id"]: {"type": "function_call", "call_id": c["id"],
+                      "name": c["name"], "arguments": c["arguments"]}
+            for c in calls
+        }
+        self._delta = []  # 下一轮只发新增，历史由服务端接
+        # 链到本轮：下次 previous_response_id 指它，前缀缓存通过链继承
+        self._prev_id = getattr(resp, "id", None) or self._prev_id
+        return calls, text, count_tokens_responses(resp)
+
+    def add_tool_result(self, call_id: str, name: str,
+                        arguments: str, output: str) -> None:
+        if self._chat is not None:
+            self._chat.add_tool_result(call_id, name, arguments, output)
+            return
+        item = self._pending.pop(call_id, None)
+        if item is not None:
+            # 先补回模型自己发出的 function_call，再跟工具输出，保持成对
+            self._delta.append(item)
+        self._delta.append(
+            {"type": "function_call_output", "call_id": call_id, "output": output}
+        )
+        # 同步一份 Chat 格式的消息：真降级时能直接接上，不用重放历史
+        self.messages.append({
+            "role": "assistant",
+            "content": self._last_text or None,
+            "tool_calls": [{"id": call_id, "type": "function",
+                            "function": {"name": name, "arguments": arguments}}],
+        })
+        self.messages.append(
+            {"role": "tool", "tool_call_id": call_id, "content": output}
+        )
+
+
+def _make_runner(messages: list[dict]) -> "_ChatRunner | _ResponsesRunner":
+    """按配置与前缀缓存可用性选执行器。缓存建不出来就走 Chat，行为不变。"""
+    prefix_id = _get_prefix_cache()
+    if prefix_id:
+        return _ResponsesRunner(
+            prefix_id,
+            # 跳过 SYSTEM_PROMPT：它已经在缓存前缀里，不能再随 items 发一遍
+            _messages_to_items(messages, skip_system=True),
+            messages=messages,
+        )
+    return _ChatRunner(messages)
+
+
 def _run_agent(question: str, history: list[dict] | None = None,
                prev_sql: str | None = None,
                seeded_context: str = "",
@@ -888,6 +1094,12 @@ def _run_agent(question: str, history: list[dict] | None = None,
     replan_count = 0
     # 最后一次成功执行的结构化结果（给前端渲染表格/图表用）
     last_result: dict | None = None
+    # 本次 run 里跑成功过的 SQL（归一化 -> 首次结果文本）。
+    # 模型常有「再确认一下」的冲动，把同一条 SQL 重跑一遍，而每一遍都要
+    # 多一轮 LLM 往返 + 一次全量上下文重发。命中就直接复用结果，不打数据库
+    executed_sql: dict[str, str] = {}
+    # execute_sql 的实际调用次数，用于 max_execute_calls 止损
+    execute_count = 0
     # 本次 run 里模型自己检索到的结构上下文（list_tables / describe_table /
     # get_metric / sample_column 的产出累积），供 repair_sql 复用，
     # 避免同一段 DDL 在模型参数里被复述、在上下文里被重复携带。
@@ -908,23 +1120,18 @@ def _run_agent(question: str, history: list[dict] | None = None,
         if len(schema_context) > MAX_SCHEMA_CONTEXT:
             schema_context = schema_context[-MAX_SCHEMA_CONTEXT:]
 
+    runner = _make_runner(messages)
     for _ in range(settings.max_agent_steps):
-        # minimal：每一轮只是「选一个工具」或「复述结论」，
-        # 默认档会为每次选工具思考上千 token。注意这是执行步的档位：
-        # 需要真正做规划的那一步（S2 planner）要单独放开，不能在这里调
-        resp = chat(messages=messages, tools=TOOLS, reasoning_effort="minimal")
-        usage = count_tokens(resp)
-        # 同上：缺字段按 0 处理（测试会把 count_tokens 换成三键假实现）
+        turn_calls, turn_text, usage = runner.step()
+        # 缺字段按 0 处理（测试会把 count_tokens 换成三键假实现）
         for k in usage_total:
             usage_total[k] += usage.get(k, 0)
 
-        message = resp.choices[0].message
-        if message.tool_calls:
-            for call in message.tool_calls:
-                fn = call.function
-                name = fn.name
+        if turn_calls:
+            for call in turn_calls:
+                name = call["name"]
                 try:
-                    arguments = json.loads(fn.arguments or "{}")
+                    arguments = json.loads(call["arguments"] or "{}")
                 except json.JSONDecodeError:
                     arguments = {}
 
@@ -940,84 +1147,113 @@ def _run_agent(question: str, history: list[dict] | None = None,
                     failure = None
                     extra_steps = []
                 else:
-                    # 模型跳过检索直接写 SQL 时，服务端补一次检索：工具声明里
-                    # 「先 list/describe」是软约束，这里把它变成硬约束——
-                    # 补进来的结构随工具结果一起回喂，模型下一轮就能据它重写
-                    auto_ctx = ""
-                    if name == "execute_sql" and not schema_context:
-                        auto_ctx = schema_retriever.search_schema(
-                            question, anchor_tables=anchors
-                        )
-                        _append_context(auto_ctx)
-
-                    out, latency, raw = _dispatch(
-                        name, arguments, schema_context, prev_sql, anchors
-                    )
-                    if name in _SCHEMA_TOOLS:
-                        _append_context(out)  # 供本轮后续的 repair_sql 复用
-                    if name == "repair_sql":
-                        repair_count += 1
-                    if raw and raw.get("ok"):
-                        last_result = raw  # 保留最后一次成功执行的完整结果
+                    out = ""
+                    latency = 0.0
+                    raw = None
                     crit = None
                     failure = None
                     extra_steps: list[dict] = []
-                    # raw is None 说明工具本身没跑起来（抛异常 / 缺参数），
-                    # 那不是 SQL 的失败，分类和重规划都无从谈起：
-                    # 此时让「[工具执行异常]」这段文本自己说话，别硬塞一个处置指令
-                    if name == "execute_sql" and raw is not None:
-                        if auto_ctx:
-                            # 补充的结构放在结果之后：结果/报错必须留在最前面，
-                            # 否则 result_preview 里只看得到 DDL，排障时反而找不到错
-                            out = (
-                                f"{out}\n\n[服务端补充检索] 本次执行前没有调用 describe_table，"
-                                "相关表结构已自动补检索如下。若上面的报错指向表/列不存在，"
-                                "请按下面的结构重写 SQL 后重新 execute_sql。\n"
-                                + auto_ctx
+                    # 同一条 SQL 只落库一次：命中就复用上一次的结果文本，
+                    # 既不查数据库，也不让这一轮变成「白跑一次」
+                    key = (_norm_sql(str(arguments.get("sql") or ""))
+                           if name == "execute_sql" else "")
+                    if key and key in executed_sql:
+                        out = (
+                            "[跳过重复执行] 这条 SQL 本次已经跑过，结果就在上文。"
+                            "不要重复执行，直接基于已有结果给出结论。\n\n"
+                            + executed_sql[key]
+                        )
+                    elif (name == "execute_sql"
+                          and execute_count >= settings.max_execute_calls):
+                        # 止损阀：不是步数上限，而是「真正落库的次数」上限。
+                        # 达到后不再执行，但仍让模型自己总结，不静默截断
+                        out = (
+                            f"[已达到最大执行次数 {settings.max_execute_calls} 次] "
+                            "禁止继续调用 execute_sql。请基于已有结果给出结论；"
+                            "若确实没拿到可用数据，就如实说明失败原因，"
+                            "不要让用户以为查询成功。"
+                        )
+                    else:
+                        # 模型跳过检索直接写 SQL 时，服务端补一次检索：工具声明里
+                        # 「先 list/describe」是软约束，这里把它变成硬约束——
+                        # 补进来的结构随工具结果一起回喂，模型下一轮就能据它重写
+                        auto_ctx = ""
+                        if name == "execute_sql" and not schema_context:
+                            auto_ctx = schema_retriever.search_schema(
+                                question, anchor_tables=anchors
                             )
-                        if not raw.get("ok"):
-                            # 失败先分类：执行类交给 repair，信息类回检索层补
-                            failure = failure_mod.from_error(
-                                raw.get("error_type"), str(raw.get("error") or "")
-                            )
-                        else:
-                            # 结果自检：SQL 跑通不代表答案对，可疑时把提示交还给模型
-                            out, crit = _apply_critique(
-                                question, arguments.get("sql", ""), raw, out
-                            )
-                            critique_count += 1 if crit else 0
-                            if crit:
-                                failure = failure_mod.from_critique(crit["findings"])
+                            _append_context(auto_ctx)
 
-                        # 信息类失败：在错的计划上改 SQL 只会越修越偏（漏表正是这类），
-                        # 先回去把缺的结构/取值/口径补上，模型下一轮才有依据重写。
-                        # 只做一次：重规划是多一次 high 档调用，救不回来就该止损，
-                        # 不能让「补检索」变成新的死循环
-                        if (failure and failure.action == failure_mod.REPLAN
-                                and replan_count < settings.max_replans):
-                            extra_ctx, extra_steps, plan_usage, rerr = _replan_after_failure(
-                                question, failure, prev_sql, _seen_tables(steps),
-                                schema_context, anchors,
-                            )
-                            replan_count += 1
-                            for k in usage_total:
-                                usage_total[k] += plan_usage.get(k, 0)
-                            if extra_ctx:
-                                # 补进 schema_context：后续 repair 和下一次 execute
-                                # 都能用上，不会因为「没有 auto_ctx」再判一次无上下文
-                                _append_context(extra_ctx)
+                        out, latency, raw = _dispatch(
+                            name, arguments, schema_context, prev_sql, anchors
+                        )
+                        if name in _SCHEMA_TOOLS:
+                            _append_context(out)  # 供本轮后续的 repair_sql 复用
+                        if name == "repair_sql":
+                            repair_count += 1
+                        if raw and raw.get("ok"):
+                            last_result = raw  # 保留最后一次成功执行的完整结果
+                        # raw is None 说明工具本身没跑起来（抛异常 / 缺参数），
+                        # 那不是 SQL 的失败，分类和重规划都无从谈起：
+                        # 此时让「[工具执行异常]」这段文本自己说话，别硬塞一个处置指令
+                        if name == "execute_sql" and raw is not None:
+                            if auto_ctx:
+                                # 补充的结构放在结果之后：结果/报错必须留在最前面，
+                                # 否则 result_preview 里只看得到 DDL，排障时反而找不到错
                                 out = (
-                                    f"{out}\n\n"
-                                    f"{failure_mod.hint(failure, supplemented=True)}"
-                                    f"\n\n[重规划补充检索]\n{extra_ctx}"
+                                    f"{out}\n\n[服务端补充检索] 本次执行前没有调用 describe_table，"
+                                    "相关表结构已自动补检索如下。若上面的报错指向表/列不存在，"
+                                    "请按下面的结构重写 SQL 后重新 execute_sql。\n"
+                                    + auto_ctx
+                                )
+                            if not raw.get("ok"):
+                                # 失败先分类：执行类交给 repair，信息类回检索层补
+                                failure = failure_mod.from_error(
+                                    raw.get("error_type"), str(raw.get("error") or "")
                                 )
                             else:
-                                out = (
-                                    f"{out}\n\n{failure_mod.hint(failure)}"
-                                    f"\n（自动重规划没产出可用计划：{rerr}）"
+                                # 结果自检：SQL 跑通不代表答案对，可疑时把提示交还给模型
+                                out, crit = _apply_critique(
+                                    question, arguments.get("sql", ""), raw, out
                                 )
-                        elif failure:
-                            out = f"{out}\n\n{failure_mod.hint(failure)}"
+                                critique_count += 1 if crit else 0
+                                if crit:
+                                    failure = failure_mod.from_critique(crit["findings"])
+
+                            # 信息类失败：在错的计划上改 SQL 只会越修越偏（漏表正是这类），
+                            # 先回去把缺的结构/取值/口径补上，模型下一轮才有依据重写。
+                            # 只做一次：重规划是多一次 high 档调用，救不回来就该止损，
+                            # 不能让「补检索」变成新的死循环
+                            if (failure and failure.action == failure_mod.REPLAN
+                                    and replan_count < settings.max_replans):
+                                extra_ctx, extra_steps, plan_usage, rerr = _replan_after_failure(
+                                    question, failure, prev_sql, _seen_tables(steps),
+                                    schema_context, anchors,
+                                )
+                                replan_count += 1
+                                for k in usage_total:
+                                    usage_total[k] += plan_usage.get(k, 0)
+                                if extra_ctx:
+                                    # 补进 schema_context：后续 repair 和下一次 execute
+                                    # 都能用上，不会因为「没有 auto_ctx」再判一次无上下文
+                                    _append_context(extra_ctx)
+                                    out = (
+                                        f"{out}\n\n"
+                                        f"{failure_mod.hint(failure, supplemented=True)}"
+                                        f"\n\n[重规划补充检索]\n{extra_ctx}"
+                                    )
+                                else:
+                                    out = (
+                                        f"{out}\n\n{failure_mod.hint(failure)}"
+                                        f"\n（自动重规划没产出可用计划：{rerr}）"
+                                    )
+                            elif failure:
+                                out = f"{out}\n\n{failure_mod.hint(failure)}"
+
+                        if name == "execute_sql":
+                            execute_count += 1
+                            if key and raw is not None and raw.get("ok"):
+                                executed_sql[key] = out
 
                 step = {
                     "tool": name,
@@ -1037,23 +1273,11 @@ def _run_agent(question: str, history: list[dict] | None = None,
                 steps.append(step)
                 # 重规划的检索步骤记在这次失败之后：时序上它们本来就是「失败之后才补的」
                 steps.extend(extra_steps)
-                messages.append(
-                    {
-                        "role": "assistant",
-                        "content": None,
-                        "tool_calls": [
-                            {"id": call.id, "type": "function",
-                             "function": {"name": name, "arguments": fn.arguments or "{}"}}
-                        ],
-                    }
-                )
-                messages.append(
-                    {"role": "tool", "tool_call_id": call.id, "content": out}
-                )
+                runner.add_tool_result(call["id"], name, call["arguments"], out)
             continue  # 工具调用后继续循环
 
         # 无工具调用 -> 最终自然语言回答
-        answer = message.content or ""
+        answer = turn_text
         latency_ms = int((time.time() - start) * 1000)
         return {
             "question": question,
@@ -1106,7 +1330,7 @@ def baseline_generate_sql(question: str, schema_context: str = "") -> str:
     # 与 generate_sql 同档：消融要隔离「有没有编排」这一个变量，
     # 思考长度在 A/C/D 三组必须一致，否则比出来的差异不干净
     resp = chat(messages=[{"role": "user", "content": prompt}], temperature=0.1,
-                reasoning_effort="minimal")
+                reasoning_effort="low")
     sql = (resp.choices[0].message.content or "").strip()
     if sql.startswith("```"):
         lines = sql.splitlines()

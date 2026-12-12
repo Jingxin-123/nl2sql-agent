@@ -21,6 +21,34 @@ METRICS_YAML = Path(__file__).resolve().parent.parent / "data" / "metrics.yaml"
 # 否则「销售额」这种业务词仍然抢不过字面命中，等于没接线。
 SYNONYM_TABLE_BONUS = 5
 
+# 业务动词 -> 表 的兜底映射。问题里「退过款」「下过单」这类词中间夹字，
+# 子串匹配对不上指标 synonyms（「退过款」不含「退款」），但动词指向的事实表
+# 是确定的。动词是强语义：给的分要压过「事实权重」对模拟表的压制（fact 只有 2 分），
+# 否则「发货 → logistics」这类模拟表会被 fact 挤掉、进不了 top_n。
+VERB_TABLES = {
+    "退": "refund", "退款": "refund", "退货": "refund",
+    "下单": "orders", "购买": "orders",
+    "发货": "logistics", "物流": "logistics",
+}
+
+# 表级「事实权重」：真实/派生表在选表时优先于模拟表。
+# 依据 SHOP_DATASET.md 的数据可信度分级——模拟表不可用于业务结论，
+# 真实/派生表都可回溯。这里只分「模拟 vs 非模拟」两档：
+# 「真实」和「派生」同权（派生列也是由真实字段算出、可信），只有「模拟」不享加成。
+# 只加分不扣分：模拟表不降权，只是不享受事实加成，用户明确问「购物车/支付方式」时，
+# 表名直接命中仍能正常选中。
+FACT_BONUS = {"真实": 2, "派生": 2, "模拟": 0}
+
+
+def _table_fact_level(comment: str) -> str:
+    """按表注释判断数据可信度：真实 > 派生 > 模拟。无标注按「派生」中性处理。"""
+    c = comment or ""
+    if "模拟" in c:
+        return "模拟"
+    if "真实" in c:
+        return "真实"
+    return "派生"
+
 # 从 formula 里剥掉的 SQL 关键字与函数名，剩下的标识符才可能是列名
 SQL_KEYWORDS = {
     "select", "from", "where", "group", "by", "order", "limit", "having",
@@ -165,7 +193,11 @@ def build_synonym_index() -> dict[str, dict[str, set[str]]]:
     known_tables = set(_all_table_names())
     for name, meta in (metrics.get("metrics") or {}).items():
         formula = meta.get("formula", "")
-        table_targets = _tables_in(formula)
+        # 显式 tables 优先：指标真实依赖的表，比从 formula 反推更全。
+        # 「销售额」依赖 order_item（商品维度），但 formula 里只写了 orders，
+        # 光靠 _tables_in 提不出 order_item，导致「销售额最高的 5 个商品」漏表。
+        explicit = meta.get("tables")
+        table_targets = set(explicit) if explicit else _tables_in(formula)
         column_targets = _columns_in(formula, known_tables)
         # 指标名本身也当作同义词：用户说「销售额」，与 synonyms 里的词等价
         for word in [name, *(meta.get("synonyms") or [])]:
@@ -408,10 +440,51 @@ def search_schema(question: str, top_n: int = 3,
     tokens = set(_tokenize(question))
     syn_tables, syn_columns = synonym_targets(question)
 
-    def _score(name: str, cols: list[dict]) -> int:
-        return score_table(tokens, name, cols, syn_tables)
+    # 表级事实权重：真实/派生表优先于模拟表。提前取 kb 拿表注释。
+    kb = get_schema_kb()
+    fact_bonus = {
+        t: FACT_BONUS[_table_fact_level(meta.get("comment", ""))]
+        for t, meta in kb.get("tables", {}).items()
+    }
 
-    ranked = sorted(schema.items(), key=lambda kv: _score(*kv), reverse=True)
+    # 方案 B 兜底：synonym 命中的「业务列」反推持有它的表，给一个低权重分，
+    # 确保该表「在场」但不抢高分排序。只反推纯业务列（amount/quantity/status），
+    # 绝不反推 xxx_id 外键列——否则所有持该外键的表一起得分，维度表会被挤出去。
+    extra_tables = set()
+    if syn_columns:
+        for t, cols in schema.items():
+            col_names = {c["name"].lower() for c in cols}
+            for col in syn_columns:
+                if col.lower() in col_names and not col.lower().endswith("_id"):
+                    extra_tables.add(t)
+                    break
+
+    # 动词兜底：退→refund、下单→orders、发货→logistics。
+    # 动词是强语义，单独记 verb_tables、给高于事实权重(2)的分，模拟表也能进候选。
+    verb_tables = set()
+    q_lower = question.lower()
+    for verb, tbl in VERB_TABLES.items():
+        if verb in q_lower:
+            verb_tables.add(tbl)
+
+    def _score(name: str, cols: list[dict]) -> int:
+        base = score_table(tokens, name, cols, syn_tables)
+        # 列反推表给 1 分兜底：高于 0（不会被过滤），远低于同义词 5 分和字面 3 分
+        if name in extra_tables and name not in syn_tables:
+            base += 1
+        # 动词强语义：+4 压过事实权重(2)，确保模拟表(如 logistics)也能进 top_n
+        if name in verb_tables and name not in syn_tables:
+            base += 4
+        # 事实权重：真实/派生表 +2，模拟表 +0
+        base += fact_bonus.get(name, 0)
+        return base
+
+    # 同分时事实表优先（fact_bonus 作 tie-break），不回落字母序
+    ranked = sorted(
+        schema.items(),
+        key=lambda kv: (_score(*kv), fact_bonus.get(kv[0], 0)),
+        reverse=True,
+    )
     related = [(t, cols) for t, cols in ranked[:top_n] if _score(t, cols) > 0]
     if not related:
         related = ranked[: min(top_n, len(ranked))]  # 兜底：全库表太少时给前 N 张
@@ -420,7 +493,6 @@ def search_schema(question: str, top_n: int = 3,
     # 切片词 = 检索词 + 指标口径依赖的列。判分要准，切片宁多不少：
     # 少了 amount，「销售额」这条就只能拿一张没有金额列的表去写 SQL。
     slice_tokens = tokens | syn_tables | syn_columns
-    kb = get_schema_kb()
     # 闭包补进来的桥接表也算「已选中」，否则它们与外层表的 JOIN 条件会被漏掉
     selected = schema_kb.join_closure(kb, [t for t, _ in related])
     ddl = schema_kb.slice_ddl(

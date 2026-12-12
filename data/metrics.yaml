@@ -16,33 +16,40 @@
 
 metrics:
   销售额:
-    definition: orders.amount 求和；orders 只含有效交易，退款不计入，须单独查 refund
-    formula: "SUM(orders.amount) WHERE orders.status = 'paid'"
+    definition: orders.amount 求和；商品维度须走 order_item.amount（orders 无 product_id）
+    formula: "SUM(orders.amount) WHERE orders.status = 'paid' ｜ SUM(order_item.amount)"
     synonyms: [sales, revenue, 营收, 成交额, gmv, 消费金额, 销售金额]
+    tables: [orders, order_item]
   下单量:
     definition: orders 表的订单数，一行订单对应一个 invoice_no
     formula: "COUNT(orders.id)"
     synonyms: [订单数, 单量, 订单量, order count]
+    tables: [orders]
   销量:
     definition: order_item.quantity 求和，单位是「件」，与销售额是两个概念，不可混用
     formula: "SUM(order_item.quantity)"
     synonyms: [销售量, 件数, 卖了多少件, units sold]
+    tables: [order_item]
   客单价:
     definition: 销售额 / 订单数，即每单平均金额；不是每个用户的平均消费
     formula: "SUM(orders.amount) / COUNT(orders.id)"
     synonyms: [每单均价, 平均订单金额, aov]
+    tables: [orders]
   人均消费 ARPU:
     definition: 销售额 / 有下单记录的用户数，即每个用户平均花多少钱
     formula: "SUM(orders.amount) / COUNT(DISTINCT orders.user_id)"
     synonyms: [arpu, 人均消费, 用户平均消费]
+    tables: [orders]
   复购率:
     definition: orders 表中下单次数>=2 的用户数 / 总下单用户数
     formula: "COUNT(DISTINCT CASE WHEN 下单次数>=2 THEN orders.user_id END) / COUNT(DISTINCT orders.user_id)"
     synonyms: [repurchase, 回购率, 重复购买率]
+    tables: [orders]
   退款金额:
     definition: refund 表的退款金额合计（真实取消单/退货行）；refund 与 orders 无单号交集
     formula: "SUM(refund.amount)"
     synonyms: [退款, 退货, 退款额, refund]
+    tables: [refund]
 
 # ============ 维度定义（语义层）：决定「按什么分组」 ============
 # 和指标分开写的理由：指标回答「算什么」，维度回答「按什么切」。

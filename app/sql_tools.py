@@ -39,6 +39,23 @@ UNKNOWN_ERROR = "UNKNOWN_ERROR"
 
 # ---------- AST 校验 ----------
 
+def _is_aggregate(expr: exp.Select) -> bool:
+    """判断 SELECT 是否是聚合/分组查询（含 GROUP BY 或聚合函数）。
+
+    这类查询不自动补 LIMIT：
+    - 单值聚合（COUNT/SUM/AVG/MIN/MAX 无 GROUP BY）本就只返回一行，补了无意义；
+    - GROUP BY 补 LIMIT 会把分组结果静默截断（如 GROUP BY user_id 有 5852 个分组，
+      补 LIMIT 1000 会丢掉 4852 个），截断不该由安全层默默决定。
+    分组结果过多时由执行层 fetchmany(max_result_rows) 兜底。
+    """
+    if expr.args.get("group") is not None:
+        return True
+    for node in expr.walk():
+        if isinstance(node, exp.AggFunc):
+            return True
+    return False
+
+
 def validate_sql(sql: str) -> dict:
     """sqlglot AST 白名单校验。返回 {valid, reason, sql}（sql 为自动补 LIMIT 后的版本）。"""
     try:
@@ -77,8 +94,8 @@ def validate_sql(sql: str) -> dict:
         # 禁止注释内注入的多语句（sqlglot 对注释内分号会在 parse 阶段拆成多语句，已被上面拦截）
         # 窗口函数/子查询等属于正常 SELECT 能力，放行
 
-    # 自动补 LIMIT（无 LIMIT 的 SELECT 加上限）
-    if expr.args.get("limit") is None:
+    # 自动补 LIMIT（无 LIMIT 的明细查询加上限；聚合/分组查询不加，见 _is_aggregate）
+    if not _is_aggregate(expr) and expr.args.get("limit") is None:
         expr = expr.limit(settings.max_result_rows)
 
     return {"valid": True, "reason": "ok", "sql": expr.sql(dialect="mysql")}

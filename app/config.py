@@ -8,6 +8,20 @@ class Settings(BaseSettings):
     llm_base_url: str = "https://ark.cn-beijing.volces.com/api/v3"
     llm_model: str = "doubao-seed-evolving"
 
+    # 前缀缓存（显式缓存）：把 SYSTEM_PROMPT + 6 个工具定义存成服务端前缀，
+    # 后续每轮用 previous_response_id 引用，不再重复传这段固定内容。
+    #
+    # 三个前提，缺一个就会创建失败：
+    # 1. 只能走 Responses API——方舟的显式缓存不支持 Chat API；
+    # 2. 要在方舟控制台「开通管理」里开通该模型的「推理（缓存）定价」能力；
+    # 3. 前缀 input 需 ≥ 256 tokens（当前 SYSTEM_PROMPT + TOOLS 约 1.5k，够）。
+    # 创建失败不会阻断主流程：自动回落到 Chat API，行为与关闭时完全一致。
+    llm_prefix_cache: bool = False
+    # 前缀缓存在服务端的保留时长（秒）。过期后下一轮请求会失败并触发重建，
+    # 所以给足 1 天：这段前缀只有 1.5k token，一天的存储费不足 0.000001 元，
+    # 而「过期导致的首次请求失败」对使用者是可感知的
+    llm_prefix_cache_ttl: int = 86400
+
     # MySQL 运行时只读账号
     db_host: str = "127.0.0.1"
     db_port: int = 3306
@@ -28,6 +42,12 @@ class Settings(BaseSettings):
     # 8 步在三表问题上会顶到上限（截断后 answer 变成「请换个问法」），
     # 12 留出一次 repair 或一次补充检索的余量
     max_agent_steps: int = 12
+    # 一次 run 里 execute_sql 最多执行几次。这是个「止损阀」，不是步数上限：
+    # 步数上限管的是所有工具，这里单独管真正落库的查询。实测一条「按月汇总」
+    # 被模型跑了 6 遍（每遍一轮 LLM 往返 + 一次全量上下文重发），token 直接
+    # 三倍。正常复杂题 2~3 次（首次 + 修正 + 复核）足够，4 留一次余量；
+    # 达上限后不再执行，改为要求模型基于已有结果给结论，不会静默截断
+    max_execute_calls: int = 4
 
     # 显式计划（S2）：off 不启用 / auto 仅复杂问题规划 / always 全部规划。
     # 默认 off 是刻意的——计划路径多一次 LLM 调用，收益必须先用

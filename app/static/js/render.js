@@ -144,7 +144,17 @@ export function renderMsg(m) {
   const bits = [];
   if (d.latency_ms != null) bits.push("⏱ " + (d.latency_ms / 1000).toFixed(1) + "s");
   if (d.cached) bits.push("⚡ 缓存命中");
-  if (d.usage && d.usage.total_tokens != null) bits.push(d.usage.total_tokens + " tokens");
+  if (d.usage && d.usage.total_tokens != null) {
+    // 拆开展示：total 含缓存命中部分，只看它无法判断「贵是因为内容胖，
+    // 还是缓存没命中」。命中量单独标出来，缓存是否生效一眼可见
+    const u = d.usage;
+    const hit = u.cached_tokens || 0;
+    const inp = u.prompt_tokens || 0;
+    const out = u.completion_tokens || 0;
+    bits.push(hit > 0
+      ? u.total_tokens + " tokens（命中 " + hit + " / 输入 " + inp + " / 输出 " + out + "）"
+      : u.total_tokens + " tokens（输入 " + inp + " / 输出 " + out + "）");
+  }
   if (d.tool_names && d.tool_names.length) bits.push(d.tool_names.join(" → "));
   if (d.fast_path) bits.push("快速路径");
   if (d.planner) bits.push("计划路径");

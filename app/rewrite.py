@@ -55,9 +55,9 @@ def rewrite(question: str, history: list[dict], max_retries: int = 0) -> str:
         question=question,
     )
     try:
-        # minimal：只做指代消解（把「它」补成具体对象），不需要推理
+        # low：只做指代消解（把「它」补成具体对象），不需要推理
         resp = chat(messages=[{"role": "user", "content": prompt}], temperature=0, max_tokens=200,
-                    reasoning_effort="minimal")
+                    reasoning_effort="low")
         new_q = (resp.choices[0].message.content or "").strip()
     except Exception:
         return question
