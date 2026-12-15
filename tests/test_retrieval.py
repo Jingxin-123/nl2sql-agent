@@ -95,9 +95,16 @@ def test_sales_question_gets_amount_column() -> None:
 
 @requires_db
 def test_enum_values_reach_prompt() -> None:
-    """status 的枚举取值要进上下文：口径依赖 status='paid'，模型不能靠猜。"""
+    """status 的枚举取值要进上下文：口径依赖 status='paid'，模型不能靠猜。
+
+    新库（nl2sql_shop）orders.status 只有 paid —— 退款在独立的 refund 表里，
+    'refunded' 这个取值一条都没有。所以这里反过来断言它不出现：
+    出现即说明枚举采样又读回了旧库，而带着它生成的 SQL 会永久返回空集。
+    """
     ctx = sr.search_schema("每个类目的销售额")
-    assert "paid" in ctx and "refunded" in ctx
+    assert "paid" in ctx
+    assert "refunded" not in ctx
+    assert "refund" in sr.search_schema("退款金额最高的商品")
 
 
 @requires_db
@@ -122,3 +129,64 @@ def test_kb_snapshot_matches_live_schema() -> None:
     """快照与实时库表集合必须一致，否则渲染会给出不存在的表。"""
     kb = sr.get_schema_kb()
     assert set(kb["tables"]) == set(sr.get_all_schema())
+
+
+# ---------- 上下文按需裁剪（体积即成本，全是实测踩过的浪费） ----------
+
+@requires_db
+def test_metrics_only_when_asked() -> None:
+    """没提到任何指标的问题，不该背上 6 条口径。"""
+    assert sr.relevant_metrics("一共有多少个用户？") == {}
+    ctx = sr.search_schema("一共有多少个用户？")
+    assert "指标口径" not in ctx
+    assert "复购率" not in ctx
+
+
+@requires_db
+def test_metrics_picked_by_synonym() -> None:
+    """提到「销售额」就只给销售额这一条，别的口径不跟着进上下文。"""
+    hit = sr.relevant_metrics("每个类目的销售额")
+    assert "销售额" in hit
+    assert "复购率" not in hit
+    ctx = sr.search_schema("每个类目的销售额")
+    assert "status = 'paid'" in ctx
+
+
+@requires_db
+def test_join_only_between_selected_tables() -> None:
+    """JOIN 条件只出现两端都被选中的表，没选中的表不能蹭进来。"""
+    ctx = sr.search_schema("一共有多少个用户？")
+    selected = {t for t in sr.get_all_schema() if f"CREATE TABLE `{t}`" in ctx}
+    for line in ctx.splitlines():
+        if "=" in line and "." in line and line.startswith("- "):
+            left = line.split("=")[0].strip()[2:].split(".")[0]
+            right = line.split("=")[1].strip().split(".")[0]
+            assert left in selected and right in selected, line
+
+
+@requires_db
+def test_history_sql_at_most_one() -> None:
+    """示例只取一条：两条全量注入时多数问题与示例毫无交集。"""
+    assert len(sr.relevant_history_sql("每个类目的销售额")) <= 1
+    assert len(sr.relevant_history_sql("今天天气怎么样")) == 0
+
+
+@requires_db
+def test_month_question_keeps_format_hint() -> None:
+    """按月分组要带 %Y-%m：它原本只藏在「上月」口径里，过滤后不能丢。"""
+    assert "%Y-%m" in sr.search_schema("按月统计销售额")
+    assert "%Y-%m" not in sr.search_schema("一共有多少个用户？")
+
+
+@requires_db
+def test_context_stays_small() -> None:
+    """最简单的问题不该有任何固定开销。
+
+    基线（nl2sql_shop，12 表真实库）：单表问题约 1.3k 字符，
+    全库 DDL 全量注入是 5.2k 字符。阈值 1.8k 留出「检索多给一张表」的余量，
+    但仍能拦住把 12 张表全塞进去的回归。
+    （原阈值 900 是 5 表自造库 nl2sql_demo 时代定的，切库后不再适用。）
+    """
+    for q in ["一共有多少个用户？", "按月统计销售额"]:
+        size = len(sr.search_schema(q))
+        assert size < 1800, (q, size)

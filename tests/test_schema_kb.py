@@ -125,14 +125,18 @@ def test_slice_keeps_key_columns() -> None:
     assert "`order_time`" in ddl          # 时间列 → 通用过滤维度
 
 
-def test_slice_drops_irrelevant_column() -> None:
-    """问「类目」时，product 只剩主键 + 外键 + 时间列，无关列被裁掉。"""
+def test_slice_keeps_measure_columns_in_small_table() -> None:
+    """5 表规模下 product 全是键/时间/度量列，切片应当一列都不删。
+
+    早期版本会把 price 裁掉（问的是「类目」，price 名字命不中），
+    对「每个类目的商品均价」这类问题就是灾难：模型没有任何价格列可用。
+    """
     meta = dict(_kb()["tables"]["product"], name="product")
     ddl = slice_table(meta, tokens={"类目"})
-    assert "`price`" not in ddl
-    assert "`name`" not in ddl
-    assert "已裁剪至 3 列" in ddl
+    assert "`price`" in ddl        # 度量列
     assert "`category_id`" in ddl  # 外键保留，否则 JOIN 写不出来
+    assert "`on_sale_time`" in ddl
+    assert "`name`" not in ddl     # 描述性列仍会被裁，切片能力没有失效
 
 
 def test_slice_filters_dangling_index() -> None:
@@ -146,8 +150,10 @@ def test_slice_filters_dangling_index() -> None:
         "foreign_keys": [],
     }
     ddl = slice_table(meta, tokens={"目标"})
-    assert "idx_target" in ddl
-    assert "idx_c0" not in ddl            # c0 被裁，索引也一并消失
+    # 索引行只渲染列名（模型不写索引名），所以断言改成看列：
+    # target 有索引要留下，c0 被裁了索引也一并消失
+    assert "-- 索引列: target" in ddl
+    assert "c0" not in ddl
 
 
 def test_slice_comment_comma_not_swallowed() -> None:
@@ -266,3 +272,72 @@ def test_diff_without_old_snapshot() -> None:
 )
 def test_should_sample_enum(row_count: int, cardinality: int, expected: bool) -> None:
     assert _should_sample_enum(row_count, cardinality, max_card=12) is expected
+
+
+# ---------- 度量列绝不裁剪（真实踩过的坑） ----------
+
+def _order_item_meta() -> dict:
+    return {
+        "name": "order_item",
+        "comment": "订单明细表",
+        "row_count": 500,
+        "columns": [
+            {"name": "id", "type": "int unsigned", "data_type": "int",
+             "key": "PRI", "nullable": False, "comment": "明细ID"},
+            {"name": "order_id", "type": "int unsigned", "data_type": "int",
+             "key": "MUL", "nullable": False, "comment": "订单ID"},
+            {"name": "product_id", "type": "int unsigned", "data_type": "int",
+             "key": "MUL", "nullable": False, "comment": "商品ID"},
+            {"name": "quantity", "type": "int unsigned", "data_type": "int",
+             "key": "", "nullable": False, "comment": "数量"},
+            {"name": "amount", "type": "decimal(12,2)", "data_type": "decimal",
+             "key": "", "nullable": False, "comment": "明细金额"},
+        ],
+        "indexes": [], "foreign_keys": [],
+    }
+
+
+def test_measure_columns_never_sliced() -> None:
+    """问「累计销量」时必须保留 quantity。
+
+    曾经 order_item 被裁到只剩 id / product_id：quantity 的注释是「数量」，
+    问题里是「销量」，2-gram 命不中就被删掉，模型看不到任何数量列，
+    只能去 orders 数订单条数，产出 COUNT(orders.id)——整条 SQL 语义全错。
+    """
+    ddl = slice_table(_order_item_meta(), tokens={"累计", "销量", "商品"})
+    assert "`quantity`" in ddl
+    assert "`amount`" in ddl        # amount 同样是度量列
+
+
+def test_numeric_columns_kept_even_when_unrelated() -> None:
+    """与问题毫无关系的度量列也保留：裁掉它省不了多少 token，却可能毁掉聚合。"""
+    ddl = slice_table(_order_item_meta(), tokens={"商品"}, min_cols=1)
+    assert "`quantity`" in ddl
+
+
+def test_slice_cuts_descriptive_columns_on_wide_table() -> None:
+    """宽表的描述性文本列仍应被裁：切片能力本身要保留，只是不能碰度量列。"""
+    meta = {
+        "name": "user_profile", "comment": "用户画像宽表", "row_count": 10000,
+        "columns": [
+            {"name": "id", "type": "int", "data_type": "int", "key": "PRI",
+             "nullable": False, "comment": "ID"},
+            {"name": "user_id", "type": "int", "data_type": "int", "key": "MUL",
+             "nullable": False, "comment": "用户ID"},
+            {"name": "nickname", "type": "varchar(64)", "data_type": "varchar",
+             "key": "", "nullable": True, "comment": "昵称"},
+            {"name": "address", "type": "varchar(255)", "data_type": "varchar",
+             "key": "", "nullable": True, "comment": "收货地址"},
+            {"name": "bio", "type": "text", "data_type": "text",
+             "key": "", "nullable": True, "comment": "个人简介"},
+            {"name": "order_cnt", "type": "int", "data_type": "int",
+             "key": "", "nullable": False, "comment": "下单次数"},
+        ],
+        "indexes": [], "foreign_keys": [],
+    }
+    ddl = slice_table(meta, tokens={"用户"}, min_cols=2)
+    assert "`nickname`" not in ddl      # 描述性列，与「用户」无关 → 裁掉
+    assert "`address`" not in ddl
+    assert "`bio`" not in ddl
+    assert "`order_cnt`" in ddl         # 度量列
+    assert "已裁剪" in ddl

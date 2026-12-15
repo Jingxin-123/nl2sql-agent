@@ -11,7 +11,7 @@ from decimal import Decimal
 
 import pytest
 
-from app.result_check import compare_results, critique, is_correct
+from app.result_check import compare_results, critique, is_correct, is_correct_loose
 
 
 def _res(columns: list[str], rows: list[dict], ok: bool = True) -> dict:
@@ -68,6 +68,21 @@ def test_numeric_tolerance() -> None:
     assert compare_results(c, b)["match"] is False
 
 
+def test_round_precision_tolerance() -> None:
+    """档位 A：模型用 ROUND(x,2) 而 gold 未四舍五入，属精度处理差异，应判对。
+
+    对应实测第 44 题：gold 是 AVG(price)=6.307156，模型是 ROUND(AVG(price),2)=6.31。
+    两者四舍五入到 2 位后相等，是「精度处理」而非「算错」。
+    """
+    a = _res(["avg_price"], [{"avg_price": 6.307156}])
+    b = _res(["avg_price"], [{"avg_price": 6.31}])
+    assert compare_results(a, b)["match"] is True
+
+    # 但差距 >0.005 的真错仍要判错（如 SUM 算错）
+    c = _res(["avg_price"], [{"avg_price": 6.40}])
+    assert compare_results(c, b)["match"] is False
+
+
 def test_type_sensitive() -> None:
     """字符串 "1" 与数字 1 不应视为相等（编号 vs 数量含义不同）。"""
     a = _res(["x"], [{"x": "1"}])
@@ -108,11 +123,21 @@ def test_mismatch_row_count() -> None:
 
 
 def test_mismatch_column_count() -> None:
+    """列数不同且取值对不上 -> mismatch。
+
+    注意：列数不同本身不再是判错的理由。取值能对齐时归入 column_subset /
+    column_superset 两档单独统计（见第 4 节），否则「模型多给一个 id」
+    会把这类口径问题算成算错，30 条实测里会压低 13pt。
+    """
     a = _res(["a"], [{"a": 1}])
     b = _res(["a", "b"], [{"a": 1, "b": 2}])
     c = compare_results(a, b)
-    assert c["kind"] == "mismatch"
-    assert "列数不同" in c["reason"]
+    assert c["kind"] == "column_subset"      # 取值对得上，只是少给了 b
+    assert is_correct(c) is False
+
+    d = compare_results(_res(["a"], [{"a": 9}]), b)
+    assert d["kind"] == "mismatch"           # 取值对不上，真错
+    assert "列数不同" in d["reason"]
 
 
 def test_both_empty_marked_separately() -> None:
@@ -198,3 +223,68 @@ def test_critique_simple_queries_not_flagged(question: str) -> None:
     """简单单值/列表查询不应触发 Top-N 或分组误报。"""
     out = critique(question, "SELECT COUNT(*) AS cnt FROM `user`", ["cnt"], [{"cnt": 100}])
     assert out["suspicious"] is False
+
+
+# ============================================================
+# 4. 列集合容差：区分「列给多了/给少了」与「算错了」
+# ============================================================
+
+def test_extra_column_with_correct_values_is_superset() -> None:
+    """模型多返回一个 id，取值全对 -> column_superset，不算严格 EX。
+
+    30 条实测里这类占 4 条，混进 mismatch 会把准确率压低 13pt。
+    """
+    pred = _res(["id", "name"], [{"id": 1, "name": "手机数码"}, {"id": 2, "name": "家用电器"}])
+    gold = _res(["name"], [{"name": "手机数码"}, {"name": "家用电器"}])
+    cmp = compare_results(pred, gold)
+
+    assert cmp["kind"] == "column_superset"
+    assert cmp["match"] is False       # 严格口径不认
+    assert is_correct(cmp) is False
+    assert is_correct_loose(cmp) is True
+
+
+def test_missing_column_with_correct_values_is_subset() -> None:
+    """问题问「有哪些类目」，模型只给 name，gold 还要 id -> column_subset。"""
+    pred = _res(["name"], [{"name": "手机数码"}, {"name": "家用电器"}])
+    gold = _res(["id", "name"], [{"id": 1, "name": "手机数码"}, {"id": 2, "name": "家用电器"}])
+    cmp = compare_results(pred, gold)
+
+    assert cmp["kind"] == "column_subset"
+    assert is_correct_loose(cmp) is True
+
+
+def test_extra_column_with_different_alias_still_aligned_by_value() -> None:
+    """gold 叫 cnt、pred 叫 order_count，还多给 id：别名不可靠，按取值对齐。"""
+    pred = _res(["id", "name", "order_count"],
+                [{"id": 32, "name": "用户032", "order_count": 10}])
+    gold = _res(["name", "cnt"], [{"name": "用户032", "cnt": 10}])
+    cmp = compare_results(pred, gold)
+
+    assert cmp["kind"] == "column_superset"
+    assert is_correct_loose(cmp) is True
+
+
+def test_column_count_diff_but_wrong_values_stays_mismatch() -> None:
+    """列给多了但值也算错 -> 仍是 mismatch，容差不能掩盖真错。
+
+    对应实测 case 18「每个商品的累计销量」：gold 是 SUM(order_item.quantity)，
+    模型写成 COUNT(orders.id)，两者列数不同且取值对不上。
+    """
+    pred = _res(["id", "name", "cnt"], [{"id": 1, "name": "手机1", "cnt": 7}])
+    gold = _res(["name", "qty"], [{"name": "手机1", "qty": 3}])
+    cmp = compare_results(pred, gold)
+
+    assert cmp["kind"] == "mismatch"
+    assert is_correct(cmp) is False
+    assert is_correct_loose(cmp) is False
+
+
+def test_row_count_diff_still_mismatch_even_if_columns_align() -> None:
+    """行数不同是硬错，不做任何列容差。"""
+    pred = _res(["name"], [{"name": "a"}, {"name": "b"}])
+    gold = _res(["id", "name"], [{"id": 1, "name": "a"}])
+    cmp = compare_results(pred, gold)
+
+    assert cmp["kind"] == "mismatch"
+    assert "行数不同" in cmp["reason"]

@@ -4,8 +4,6 @@
 
 **Function Calling 驱动的 NL2SQL Agent**，核心解决四件事：SQL 准确率、执行安全、错误自恢复、结果可用性。
 
-> 简历定位：与 RAG 知识库项目互补 —— 一个查非结构化文档，一个查结构化数据库。
-
 ***
 
 ## 架构
@@ -197,7 +195,7 @@ planner 只能把原计划再产一遍；不给已看过的表，它会先重复
 | -------- | ----------------------------------- | --------------------------------- |
 | LLM      | 火山方舟 Doubao-Seed-Evolving             | 兼容 OpenAI SDK，支持 Function Calling |
 | 语言       | Python 3.10+                        | 本地用 3.10.9 验证                      |
-| Agent 编排 | 原生 OpenAI tools API + 手写 Agent Loop | 不用 LangChain，面试可讲细节               |
+| Agent 编排 | 原生 OpenAI tools API + 手写 Agent Loop | 不用 LangChain，编排逻辑完全可控               |
 | Web 框架   | FastAPI                             | Swagger 自动文档                      |
 | 数据库      | MySQL 8.0                           | UCI Online Retail II 真实电商数据，12 张表 |
 | SQL 校验   | sqlglot                             | AST 白名单、防注入、自动 LIMIT              |
@@ -354,7 +352,7 @@ nl2sql-agent/
 
 重写时拼入：原问题 + 错误类型 + 相关 DDL + 上次 SQL，最多 2 次，仍失败返回"无法理解，请换个问法"。
 
-## 工程细节（面试常问）
+## 工程细节
 
 **缓存 key 怎么设计？** `nl2sql:v1:` + 归一化问题（小写、去空白、去标点）。带版本前缀，提示词或生成逻辑大改时升版本即可整体失效；只缓存成功回答，失败不缓存；Redis 连不上时 1s 超时 + 30s 冷却后降级为无缓存。
 

@@ -116,6 +116,21 @@ def test_auto_limit_added_when_missing() -> None:
     assert f"LIMIT {settings.max_result_rows}" in result["sql"].upper().replace("\n", " ")
 
 
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT COUNT(*) FROM orders",
+        "SELECT MAX(amount) FROM orders",
+        "SELECT country, COUNT(*) FROM orders GROUP BY country",
+    ],
+)
+def test_aggregate_not_auto_limited(sql: str) -> None:
+    """聚合/分组查询不自动补 LIMIT：单值聚合本就一行，GROUP BY 补了会截断分组。"""
+    result = validate_sql(sql)
+    assert result["valid"] is True
+    assert "LIMIT" not in result["sql"].upper()
+
+
 def test_existing_limit_preserved() -> None:
     """已显式写了 LIMIT 时不覆盖（行数上限另有 fetchmany 兜底）。"""
     result = validate_sql("SELECT * FROM orders LIMIT 10")
