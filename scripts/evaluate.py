@@ -13,11 +13,11 @@
 - 计划质量（仅 P）：计划合法率 + 平均执行步数
 
 为什么必须改口径：
-30 条测试集里 17 条 gold 只有 1 行，一条 `SELECT 1` 就能被判对，
-旧口径的理论下限是 56.7%，C/D 的「100%」不代表模型准确率。
+60 条测试集里 24 条 gold 只有 1 行（无 GROUP BY 的聚合），一条 `SELECT 1` 就能被判对，
+旧口径的理论下限是 40.0%，只看行数得到的「96.7%」不代表模型准确率。
 
 用法：
-  python scripts/evaluate.py                 # 跑全部 30 条、三版
+  python scripts/evaluate.py                 # 跑全部 60 条、三版
   python scripts/evaluate.py --mode D        # 只跑 D 版
   python scripts/evaluate.py --mode P        # 只跑计划版（对比 D 的收益）
   python scripts/evaluate.py --limit 5       # 只跑前 5 条（快速冒烟）

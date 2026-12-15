@@ -167,7 +167,7 @@
       "category": "agg",
       "question": "平均每单金额是多少？",
       "gold_sql": "SELECT ROUND(AVG(amount), 2) AS avg_order_amount FROM orders",
-      "gold_result": "1 行；avg_order_amount=476.429195",
+      "gold_result": "1 行；avg_order_amount=476.43",
       "difficulty": "easy"
     },
     {
@@ -247,210 +247,240 @@
       "category": "simple",
       "difficulty": "easy",
       "question": "名字里带 CHRISTMAS 的商品有多少个？",
-      "gold_sql": "SELECT COUNT(*) AS cnt FROM product WHERE name LIKE '%CHRISTMAS%'"
+      "gold_sql": "SELECT COUNT(*) AS cnt FROM product WHERE name LIKE '%CHRISTMAS%'",
+      "gold_result": "1 行；cnt=173"
     },
     {
       "id": 32,
       "category": "simple",
       "difficulty": "easy",
       "question": "来自德国的用户有多少？",
-      "gold_sql": "SELECT COUNT(*) AS cnt FROM `user` WHERE country = 'Germany'"
+      "gold_sql": "SELECT COUNT(*) AS cnt FROM `user` WHERE country = 'Germany'",
+      "gold_result": "1 行；cnt=106"
     },
     {
       "id": 33,
       "category": "simple",
       "difficulty": "easy",
       "question": "2010 年下单的用户有多少个？",
-      "gold_sql": "SELECT COUNT(DISTINCT user_id) AS cnt FROM orders WHERE YEAR(order_time) = 2010"
+      "gold_sql": "SELECT COUNT(DISTINCT user_id) AS cnt FROM orders WHERE YEAR(order_time) = 2010",
+      "gold_result": "1 行；cnt=4205"
     },
     {
       "id": 34,
       "category": "simple",
       "difficulty": "easy",
       "question": "库存低于 100 的商品有多少个？",
-      "gold_sql": "SELECT COUNT(*) AS cnt FROM inventory WHERE stock < 100"
+      "gold_sql": "SELECT COUNT(*) AS cnt FROM inventory WHERE stock < 100",
+      "gold_result": "1 行；cnt=269"
     },
     {
       "id": 35,
       "category": "simple",
       "difficulty": "easy",
       "question": "一共有多少种支付方式？",
-      "gold_sql": "SELECT COUNT(DISTINCT method) AS cnt FROM payment"
+      "gold_sql": "SELECT COUNT(DISTINCT method) AS cnt FROM payment",
+      "gold_result": "1 行；cnt=4"
     },
     {
       "id": 36,
       "category": "simple",
       "difficulty": "easy",
       "question": "名字里带 CAKE 的商品有哪些？",
-      "gold_sql": "SELECT name FROM product WHERE name LIKE '%CAKE%' ORDER BY name"
+      "gold_sql": "SELECT name FROM product WHERE name LIKE '%CAKE%' ORDER BY name",
+      "gold_result": "128 行；name=3 TIER CAKE TIN GREEN AND CREAM | name=3 TIER CAKE TIN RED AND CREAM | name=36 FOIL HEART CAKE CASES …"
     },
     {
       "id": 37,
       "category": "simple",
       "difficulty": "easy",
       "question": "2011 年之后注册的用户有多少？",
-      "gold_sql": "SELECT COUNT(*) AS cnt FROM `user` WHERE register_time >= '2011-01-01'"
+      "gold_sql": "SELECT COUNT(*) AS cnt FROM `user` WHERE register_time >= '2011-01-01'",
+      "gold_result": "1 行；cnt=1537"
     },
     {
       "id": 38,
       "category": "simple",
       "difficulty": "easy",
       "question": "单价在 10 到 50 元之间的商品有多少个？",
-      "gold_sql": "SELECT COUNT(*) AS cnt FROM product WHERE price BETWEEN 10 AND 50"
+      "gold_sql": "SELECT COUNT(*) AS cnt FROM product WHERE price BETWEEN 10 AND 50",
+      "gold_result": "1 行；cnt=215"
     },
     {
       "id": 39,
       "category": "simple",
       "difficulty": "easy",
       "question": "单价最高的商品价格是多少？",
-      "gold_sql": "SELECT MAX(price) AS max_price FROM product"
+      "gold_sql": "SELECT MAX(price) AS max_price FROM product",
+      "gold_result": "1 行；max_price=295"
     },
     {
       "id": 40,
       "category": "simple",
       "difficulty": "easy",
       "question": "价格最高的商品叫什么名字？",
-      "gold_sql": "SELECT name FROM product ORDER BY price DESC LIMIT 1"
+      "gold_sql": "SELECT name FROM product ORDER BY price DESC LIMIT 1",
+      "gold_result": "1 行；name=VINTAGE BLUE KITCHEN CABINET"
     },
     {
       "id": 41,
       "category": "join",
       "difficulty": "medium",
       "question": "每个国家的退款笔数是多少？",
-      "gold_sql": "SELECT u.country, COUNT(r.id) AS refund_cnt FROM refund r JOIN `user` u ON u.id = r.user_id WHERE r.user_id != 0 GROUP BY u.country ORDER BY refund_cnt DESC"
+      "gold_sql": "SELECT u.country, COUNT(r.id) AS refund_cnt FROM refund r JOIN `user` u ON u.id = r.user_id WHERE r.user_id != 0 GROUP BY u.country ORDER BY refund_cnt DESC",
+      "gold_result": "30 行；country=United Kingdom, refund_cnt=15288 | country=Germany, refund_cnt=889 | country=EIRE, refund_cnt=420 …"
     },
     {
       "id": 42,
       "category": "time",
       "difficulty": "medium",
       "question": "2011 年各月份的退款金额是多少？",
-      "gold_sql": "SELECT DATE_FORMAT(refund_time, '%Y-%m') AS month, SUM(amount) AS refund_amount FROM refund WHERE YEAR(refund_time) = 2011 GROUP BY DATE_FORMAT(refund_time, '%Y-%m') ORDER BY month"
+      "gold_sql": "SELECT DATE_FORMAT(refund_time, '%Y-%m') AS month, SUM(amount) AS refund_amount FROM refund WHERE YEAR(refund_time) = 2011 GROUP BY DATE_FORMAT(refund_time, '%Y-%m') ORDER BY month",
+      "gold_result": "12 行；month=2011-01, refund_amount=91526.3 | month=2011-02, refund_amount=8375.87 | month=2011-03, refund_amount=10675.3 …"
     },
     {
       "id": 43,
       "category": "join",
       "difficulty": "medium",
       "question": "每个供应商的商品的参考单价平均值是多少？",
-      "gold_sql": "SELECT s.name, ROUND(AVG(p.price), 2) AS avg_price FROM supplier s JOIN product p ON p.supplier_id = s.id GROUP BY s.id, s.name ORDER BY avg_price DESC"
+      "gold_sql": "SELECT s.name, ROUND(AVG(p.price), 2) AS avg_price FROM supplier s JOIN product p ON p.supplier_id = s.id GROUP BY s.id, s.name ORDER BY avg_price DESC",
+      "gold_result": "40 行；name=Northwind Partners, avg_price=8.09 | name=Riverside Imports, avg_price=5.59 | name=Meridian Supplies, avg_price=5.27 …"
     },
     {
       "id": 44,
       "category": "join",
       "difficulty": "medium",
       "question": "每个类目的商品平均单价是多少？",
-      "gold_sql": "SELECT c.name, ROUND(AVG(p.price), 2) AS avg_price FROM category c JOIN product p ON p.category_id = c.id GROUP BY c.id, c.name ORDER BY avg_price DESC"
+      "gold_sql": "SELECT c.name, ROUND(AVG(p.price), 2) AS avg_price FROM category c JOIN product p ON p.category_id = c.id GROUP BY c.id, c.name ORDER BY avg_price DESC",
+      "gold_result": "10 行；name=纺织家纺, avg_price=6.31 | name=其他, avg_price=4.69 | name=珠宝饰品, avg_price=4.64 …"
     },
     {
       "id": 45,
       "category": "time",
       "difficulty": "medium",
       "question": "2011 年各月份的发货订单数是多少？",
-      "gold_sql": "SELECT DATE_FORMAT(ship_time, '%Y-%m') AS month, COUNT(*) AS ship_cnt FROM logistics WHERE YEAR(ship_time) = 2011 GROUP BY DATE_FORMAT(ship_time, '%Y-%m') ORDER BY month"
+      "gold_sql": "SELECT DATE_FORMAT(ship_time, '%Y-%m') AS month, COUNT(*) AS ship_cnt FROM logistics WHERE YEAR(ship_time) = 2011 GROUP BY DATE_FORMAT(ship_time, '%Y-%m') ORDER BY month",
+      "gold_result": "12 行；month=2011-01, ship_cnt=908 | month=2011-02, ship_cnt=994 | month=2011-03, ship_cnt=1266 …"
     },
     {
       "id": 46,
       "category": "agg",
       "difficulty": "hard",
       "question": "每个用户平均下了多少笔订单？",
-      "gold_sql": "SELECT COUNT(*) / COUNT(DISTINCT user_id) AS avg_orders_per_user FROM orders"
+      "gold_sql": "SELECT COUNT(*) / COUNT(DISTINCT user_id) AS avg_orders_per_user FROM orders",
+      "gold_result": "1 行；avg_orders_per_user=6.2532"
     },
     {
       "id": 47,
       "category": "agg",
       "difficulty": "hard",
       "question": "复购用户（下单至少 2 次）的平均消费金额是多少？",
-      "gold_sql": "SELECT ROUND(AVG(total_amount), 2) AS avg_spend FROM (SELECT user_id, SUM(amount) AS total_amount FROM orders GROUP BY user_id HAVING COUNT(*) >= 2) t"
+      "gold_sql": "SELECT ROUND(AVG(total_amount), 2) AS avg_spend FROM (SELECT user_id, SUM(amount) AS total_amount FROM orders GROUP BY user_id HAVING COUNT(*) >= 2) t",
+      "gold_result": "1 行；avg_spend=3984.57"
     },
     {
       "id": 48,
       "category": "agg",
       "difficulty": "hard",
       "question": "销量（件数）最高的 5 个商品是哪些？",
-      "gold_sql": "SELECT p.name, SUM(oi.quantity) AS total_qty FROM order_item oi JOIN product p ON p.id = oi.product_id GROUP BY p.id, p.name ORDER BY total_qty DESC LIMIT 5"
+      "gold_sql": "SELECT p.name, SUM(oi.quantity) AS total_qty FROM order_item oi JOIN product p ON p.id = oi.product_id GROUP BY p.id, p.name ORDER BY total_qty DESC LIMIT 5",
+      "gold_result": "5 行；name=WORLD WAR 2 GLIDERS ASSTD DESIGNS, total_qty=109169 | name=JUMBO BAG RED RETROSPOT, total_qty=94983 | name=WHITE HANGING HEART T-LIGHT HOLDER, total_qty=93697 …"
     },
     {
       "id": 49,
       "category": "join",
       "difficulty": "hard",
       "question": "退款金额最高的 5 个商品是哪些？",
-      "gold_sql": "SELECT p.name, SUM(r.amount) AS refund_amount FROM refund r JOIN product p ON p.id = r.product_id WHERE r.product_id != 0 GROUP BY p.id, p.name ORDER BY refund_amount DESC LIMIT 5"
+      "gold_sql": "SELECT p.name, SUM(r.amount) AS refund_amount FROM refund r JOIN product p ON p.id = r.product_id WHERE r.product_id != 0 GROUP BY p.id, p.name ORDER BY refund_amount DESC LIMIT 5",
+      "gold_result": "5 行；name=PAPER CRAFT , LITTLE BIRDIE, refund_amount=168469.6 | name=MEDIUM CERAMIC TOP STORAGE JAR, refund_amount=77479.64 | name=REGENCY CAKESTAND 3 TIER, refund_amount=16749.6 …"
     },
     {
       "id": 50,
       "category": "agg",
       "difficulty": "hard",
       "question": "有退款记录的用户有多少？",
-      "gold_sql": "SELECT COUNT(DISTINCT user_id) AS cnt FROM refund WHERE user_id != 0"
+      "gold_sql": "SELECT COUNT(DISTINCT user_id) AS cnt FROM refund WHERE user_id != 0",
+      "gold_result": "1 行；cnt=2444"
     },
     {
       "id": 51,
       "category": "agg",
       "difficulty": "hard",
       "question": "每个类目的销量（件数）合计是多少？",
-      "gold_sql": "SELECT c.name, SUM(oi.quantity) AS total_qty FROM category c JOIN product p ON p.category_id = c.id JOIN order_item oi ON oi.product_id = p.id GROUP BY c.id, c.name ORDER BY total_qty DESC"
+      "gold_sql": "SELECT c.name, SUM(oi.quantity) AS total_qty FROM category c JOIN product p ON p.category_id = c.id JOIN order_item oi ON oi.product_id = p.id GROUP BY c.id, c.name ORDER BY total_qty DESC",
+      "gold_result": "10 行；name=家居装饰, total_qty=2196692 | name=文具礼品袋, total_qty=2143084 | name=其他, total_qty=1874056 …"
     },
     {
       "id": 52,
       "category": "time",
       "difficulty": "hard",
       "question": "2011 年销售额最高的月份是几月？",
-      "gold_sql": "SELECT DATE_FORMAT(order_time, '%Y-%m') AS month, SUM(amount) AS sales FROM orders WHERE YEAR(order_time) = 2011 AND status = 'paid' GROUP BY DATE_FORMAT(order_time, '%Y-%m') ORDER BY sales DESC LIMIT 1"
+      "gold_sql": "SELECT DATE_FORMAT(order_time, '%Y-%m') AS month, SUM(amount) AS sales FROM orders WHERE YEAR(order_time) = 2011 AND status = 'paid' GROUP BY DATE_FORMAT(order_time, '%Y-%m') ORDER BY sales DESC LIMIT 1",
+      "gold_result": "1 行；month=2011-11, sales=1142145.77"
     },
     {
       "id": 53,
       "category": "agg",
       "difficulty": "hard",
       "question": "同时下过单又退过款的用户有多少？",
-      "gold_sql": "SELECT COUNT(DISTINCT o.user_id) AS cnt FROM (SELECT DISTINCT user_id FROM orders WHERE user_id IS NOT NULL) o JOIN (SELECT DISTINCT user_id FROM refund WHERE user_id != 0) r ON o.user_id = r.user_id"
+      "gold_sql": "SELECT COUNT(DISTINCT o.user_id) AS cnt FROM (SELECT DISTINCT user_id FROM orders WHERE user_id IS NOT NULL) o JOIN (SELECT DISTINCT user_id FROM refund WHERE user_id != 0) r ON o.user_id = r.user_id",
+      "gold_result": "1 行；cnt=2421"
     },
     {
       "id": 54,
       "category": "agg",
       "difficulty": "hard",
       "question": "下单量不少于 10 单的国家里，客单价最高的 5 个国家是哪些？",
-      "gold_sql": "SELECT u.country, ROUND(SUM(o.amount) / COUNT(o.id), 2) AS aov FROM orders o JOIN `user` u ON u.id = o.user_id WHERE o.status = 'paid' GROUP BY u.country HAVING COUNT(o.id) >= 10 ORDER BY aov DESC LIMIT 5"
+      "gold_sql": "SELECT u.country, ROUND(SUM(o.amount) / COUNT(o.id), 2) AS aov FROM orders o JOIN `user` u ON u.id = o.user_id WHERE o.status = 'paid' GROUP BY u.country HAVING COUNT(o.id) >= 10 ORDER BY aov DESC LIMIT 5",
+      "gold_result": "5 行；country=Netherlands, aov=2546.08 | country=Australia, aov=1944.11 | country=Denmark, aov=1681.78 …"
     },
     {
       "id": 55,
       "category": "join",
       "difficulty": "hard",
       "question": "评价平均分最高的 5 个类目是哪些？",
-      "gold_sql": "SELECT c.name, ROUND(AVG(rv.rating), 2) AS avg_rating FROM review rv JOIN product p ON p.id = rv.product_id JOIN category c ON c.id = p.category_id GROUP BY c.id, c.name ORDER BY avg_rating DESC LIMIT 5"
+      "gold_sql": "SELECT c.name, ROUND(AVG(rv.rating), 2) AS avg_rating FROM review rv JOIN product p ON p.id = rv.product_id JOIN category c ON c.id = p.category_id GROUP BY c.id, c.name ORDER BY avg_rating DESC LIMIT 5",
+      "gold_result": "5 行；name=儿童玩具, avg_rating=5 | name=其他, avg_rating=5 | name=厨房餐具, avg_rating=5 …"
     },
     {
       "id": 56,
       "category": "agg",
       "difficulty": "hard",
       "question": "下单至少 3 次的用户里，人均消费金额是多少？",
-      "gold_sql": "SELECT ROUND(AVG(total_amount), 2) AS avg_spend FROM (SELECT user_id, SUM(amount) AS total_amount FROM orders GROUP BY user_id HAVING COUNT(*) >= 3) t"
+      "gold_sql": "SELECT ROUND(AVG(total_amount), 2) AS avg_spend FROM (SELECT user_id, SUM(amount) AS total_amount FROM orders GROUP BY user_id HAVING COUNT(*) >= 3) t",
+      "gold_result": "1 行；avg_spend=4880.42"
     },
     {
       "id": 57,
       "category": "join",
       "difficulty": "hard",
       "question": "每个供应商的平均库存是多少？",
-      "gold_sql": "SELECT s.name, ROUND(AVG(i.stock), 2) AS avg_stock FROM supplier s JOIN product p ON p.supplier_id = s.id JOIN inventory i ON i.product_id = p.id GROUP BY s.id, s.name ORDER BY avg_stock DESC"
+      "gold_sql": "SELECT s.name, ROUND(AVG(i.stock), 2) AS avg_stock FROM supplier s JOIN product p ON p.supplier_id = s.id JOIN inventory i ON i.product_id = p.id GROUP BY s.id, s.name ORDER BY avg_stock DESC",
+      "gold_result": "40 行；name=Albion Trading, avg_stock=564.07 | name=Riverside Trading, avg_stock=561.69 | name=Highland Imports, avg_stock=556.81 …"
     },
     {
       "id": 58,
       "category": "time",
       "difficulty": "hard",
       "question": "2011 年各季度的销售额是多少？",
-      "gold_sql": "SELECT QUARTER(order_time) AS q, ROUND(SUM(amount), 2) AS sales FROM orders WHERE YEAR(order_time) = 2011 AND status = 'paid' GROUP BY QUARTER(order_time) ORDER BY q"
+      "gold_sql": "SELECT QUARTER(order_time) AS q, ROUND(SUM(amount), 2) AS sales FROM orders WHERE YEAR(order_time) = 2011 AND status = 'paid' GROUP BY QUARTER(order_time) ORDER BY q",
+      "gold_result": "4 行；q=1, sales=1591935.51 | q=2, sales=1770181.37 | q=3, sales=2170439.95 …"
     },
     {
       "id": 59,
       "category": "agg",
       "difficulty": "hard",
       "question": "下单量最高的 5 个国家，其平均单笔订单金额是多少？",
-      "gold_sql": "SELECT u.country, COUNT(o.id) AS order_cnt, ROUND(AVG(o.amount), 2) AS avg_amount FROM orders o JOIN `user` u ON u.id = o.user_id GROUP BY u.country ORDER BY order_cnt DESC LIMIT 5"
+      "gold_sql": "SELECT u.country, COUNT(o.id) AS order_cnt, ROUND(AVG(o.amount), 2) AS avg_amount FROM orders o JOIN `user` u ON u.id = o.user_id GROUP BY u.country ORDER BY order_cnt DESC LIMIT 5",
+      "gold_result": "5 行；country=United Kingdom, order_cnt=33361, avg_amount=438.3 | country=Germany, order_cnt=752, avg_amount=516.93 | country=France, order_cnt=592, avg_amount=533.01 …"
     },
     {
       "id": 60,
       "category": "agg",
       "difficulty": "hard",
       "question": "退货数量（件数）最多的 5 个商品是哪些？",
-      "gold_sql": "SELECT p.name, SUM(r.quantity) AS refund_qty FROM refund r JOIN product p ON p.id = r.product_id WHERE r.product_id != 0 GROUP BY p.id, p.name ORDER BY refund_qty DESC LIMIT 5"
+      "gold_sql": "SELECT p.name, SUM(r.quantity) AS refund_qty FROM refund r JOIN product p ON p.id = r.product_id WHERE r.product_id != 0 GROUP BY p.id, p.name ORDER BY refund_qty DESC LIMIT 5",
+      "gold_result": "5 行；name=PAPER CRAFT , LITTLE BIRDIE, refund_qty=80995 | name=MEDIUM CERAMIC TOP STORAGE JAR, refund_qty=74494 | name=FLAG OF ST GEORGE CAR FLAG, refund_qty=20959 …"
     }
   ]
 }

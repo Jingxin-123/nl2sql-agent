@@ -127,7 +127,7 @@ def test_mismatch_column_count() -> None:
 
     注意：列数不同本身不再是判错的理由。取值能对齐时归入 column_subset /
     column_superset 两档单独统计（见第 4 节），否则「模型多给一个 id」
-    会把这类口径问题算成算错，30 条实测里会压低 13pt。
+    会把这类口径问题算成算错，60 条实测里会压低 26.7pt。
     """
     a = _res(["a"], [{"a": 1}])
     b = _res(["a", "b"], [{"a": 1, "b": 2}])
@@ -232,7 +232,7 @@ def test_critique_simple_queries_not_flagged(question: str) -> None:
 def test_extra_column_with_correct_values_is_superset() -> None:
     """模型多返回一个 id，取值全对 -> column_superset，不算严格 EX。
 
-    30 条实测里这类占 4 条，混进 mismatch 会把准确率压低 13pt。
+    60 条实测里这类占 16 条，混进 mismatch 会把准确率压低 26.7pt。
     """
     pred = _res(["id", "name"], [{"id": 1, "name": "手机数码"}, {"id": 2, "name": "家用电器"}])
     gold = _res(["name"], [{"name": "手机数码"}, {"name": "家用电器"}])
