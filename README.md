@@ -1,435 +1,578 @@
-# 数据分析助手 Agent（NL2SQL 自然语言查数）
+# NL2SQL Data Analyst Agent
 
-业务人员用自然语言查询 MySQL 数据库：自动生成 SQL、安全执行、图表化返回结果。
+Ask a MySQL database questions in plain language: the agent writes the SQL, executes it safely, and returns charts.
 
-**Function Calling 驱动的 NL2SQL Agent**，核心解决四件事：SQL 准确率、执行安全、错误自恢复、结果可用性。
+A **function-calling NL2SQL agent** built around four problems: SQL accuracy, safe execution, self-recovery from errors, and usable results.
 
-***
+**English** · [简体中文](docs/README.zh-CN.md)
 
-## 架构
+![Python](https://img.shields.io/badge/python-3.10%2B-blue)
+![FastAPI](https://img.shields.io/badge/FastAPI-0.115%2B-teal)
+![MySQL](https://img.shields.io/badge/MySQL-8.0-orange)
+![License](https://img.shields.io/badge/license-MIT-green)
 
+## Demo
+
+Screenshots are from the real web UI against the bundled `nl2sql_shop` dataset
+(UCI Online Retail II, 12 tables), model `glm-5.3-flashx`.
+
+**A metric question** — the agent pulls the metric definition from the semantic layer, writes the SQL, and returns a number card.
+
+![Metric question](docs/screenshots/01-chat-overview.png)
+
+**A Top-N question** — answer, the executed SQL, a bar chart, and the result table.
+
+![Top-N question](docs/screenshots/02-refund-top-countries.png)
+
+**The tool trace** — every tool call with its latency and a preview of what it returned.
+
+![Tool trace](docs/screenshots/03-tool-trace.png)
+
+## Table of Contents
+
+- [Architecture](#architecture)
+  - [Why the tools are atomic](#why-the-tools-are-atomic)
+  - [Explicit planning (S2, off by default)](#explicit-planning-s2-off-by-default)
+  - [Semantic layer (QuerySpec)](#semantic-layer-queryspec)
+  - [Multi-step (S4): probing queries, not a data pipeline](#multi-step-s4-probing-queries-not-a-data-pipeline)
+  - [Failure classification (S3)](#failure-classification-s3)
+  - [Multi-turn: four layers of inheritance](#multi-turn-four-layers-of-inheritance)
+- [Tech Stack](#tech-stack)
+- [Quick Start](#quick-start)
+- [API](#api)
+- [Project Structure](#project-structure)
+- [Safe Execution](#safe-execution)
+- [Error Self-Recovery](#error-self-recovery)
+- [Engineering Notes](#engineering-notes)
+- [Testing](#testing)
+- [Evaluation](#evaluation)
+- [Known Limitations](#known-limitations)
+- [License](#license)
+
+## Architecture
+
+```mermaid
+flowchart TD
+    Q["User question (multi-turn)"] --> AUTH["JWT auth<br/>missing token → 401"]
+    AUTH --> SESS["Session layer<br/>session.py"]
+    SESS --> RW["Query rewrite<br/>resolve references into a standalone question"]
+    RW --> CACHE{"Semantic cache<br/>cache.py"}
+    CACHE -->|hit| OUT
+    CACHE -->|miss| ROUTE{"Agent orchestration<br/>route by complexity"}
+    ROUTE -->|"single table, first turn"| FAST["Fast path<br/>retrieve + generate in one call"]
+    ROUTE -->|"PLANNER_MODE=auto, complex question"| PLAN["Explicit plan<br/>validated retrieval steps, ≤2 probes"]
+    ROUTE -->|"multi-table / multi-turn / debug"| LOOP["Function calling loop"]
+    PLAN --> LOOP
+    FAST -->|failure| LOOP
+    LOOP --> TOOLS["6 atomic tools<br/>the model composes them freely"]
+    TOOLS --> EXEC{"execute_sql<br/>sqlglot AST check, read-only account"}
+    EXEC -->|error| FAIL["Failure classification<br/>failure.py"]
+    FAIL -->|execution class| REPAIR["repair_sql<br/>max 2 attempts"]
+    FAIL -->|information class| REPLAN["Re-plan retrieval<br/>max 1 attempt"]
+    REPAIR --> EXEC
+    REPLAN --> LOOP
+    EXEC -->|success| CHECK["Result self-check<br/>result_check.py"]
+    CHECK --> CHART["Result layer<br/>number / line / bar / table"]
+    CHART --> OUT["Answer + SQL + table or chart<br/>tool trace + token usage"]
 ```
-用户提问（可多轮）
-   ↓
-[JWT 鉴权]  未带 token → 401
-   ↓
-[会话层 session.py]  取历史 → [Query Rewrite] 指代消解（"那它的复购率呢" → "耳机4的复购率是多少"）
-   ↓
-[语义缓存 cache.py]  命中 → 0 次 LLM 调用直接返回（仅首轮问题走缓存）
-   ↓ miss
-[Agent 编排层]  按问题复杂度分流
-   ├─ 单表且首轮、非 debug → 快速路径：检索 + 生成一次调用完成，失败再回退
-   ├─ PLANNER_MODE=auto 且问题复杂（多表 / 环比同比 / 占比…）
-   │    → 显式计划：一次调用产出可校验的检索计划（可含 ≤2 步探路查询）
-   │      → 按依赖执行 → 结果压成事实 → 预热进工具循环
-   └─ 其余（多表 / 多轮 / 调试）→ Function Calling Loop
-   ↓
-[工具调用]（6 个原子工具，模型按需组合，不强制顺序）
-  ├─ list_tables       → 表目录：表名 / 表注释 / 行数 / 列名清单，可按关键词过滤
-  ├─ describe_table    → 单表完整 DDL（不裁列）+ 可连接的表与 JOIN 条件 + 基数说明
-  ├─ get_metric        → 指标口径：定义 + 公式 + 同义词 + 依赖表
-  ├─ sample_column     → 列的真实取值分布（确认枚举 / 时间格式 / 异常值）
-  ├─ execute_sql       → 内置 sqlglot AST 校验（只允许 SELECT）+ 只读执行，自动 LIMIT，超时保护
-  └─ repair_sql        → 报错后按错误类型重写（上限 2 次）
-   ↓ 执行失败
-[失败分类 failure.py]  执行类（语法/类型/超时/权限外可修）→ 交 repair_sql 改 SQL
-                       信息类（表/列不存在、结果为空、口径越界）→ 重规划补检索（上限 1 次）
-   ↓ 执行成功
-[结果自检 result_check.py]  空集/行数异常等可疑结果交还模型复查
-   ↓
-[结果层 chart.py]  结构化结果 → 判定 number / line / bar / table → 前端 ECharts 渲染
-   ↓
-返回：结论 + SQL + 数据表/图表 + 工具链 trace + token 统计
-```
 
-**工具为什么是「原子」的**：检索从一次 `search_schema(question)` 拆成了
-「看目录 / 描述单表 / 取口径 / 采样取值」四步。工具的入参粒度就是模型能表达的
-计划的上限——只能传一句问题，模型就没法表达「先看 refund 有没有 amount 列」这种
-中间意图，只能被动接受一段拼好的上下文，漏了表也不知道漏了。
+| Tool | What it returns |
+| --- | --- |
+| `list_tables` | Table catalog: name, comment, row count, column list — filterable by keyword |
+| `describe_table` | Full DDL of one table (no column trimming), plus joinable tables, JOIN conditions and cardinality notes |
+| `get_metric` | Metric definition: definition, formula, synonyms, dependent tables |
+| `sample_column` | Real value distribution of a column (confirm enums, time formats, outliers) |
+| `execute_sql` | Built-in sqlglot AST validation (SELECT only), read-only execution, automatic LIMIT, timeout |
+| `repair_sql` | Rewrites a failing query by error type (max 2 attempts) |
 
-`generate_sql` 工具已移除：它内部又调一次 LLM，等于在主循环里嵌一层子调用，
-而写 SQL 本来就是主模型拿着结构信息该干的事。现在主模型直接把 SQL 交给
-`execute_sql`，少一次嵌套调用、少一轮往返；单表快速路径仍用独立的生成调用
-（那是代码写死的流水线，不经过工具循环）。
+### Why the tools are atomic
 
-**显式计划（S2，默认 off）**
+Retrieval used to be a single `search_schema(question)` call. It is now four steps:
+browse the catalog, describe one table, fetch a metric definition, sample column values.
+The granularity of a tool's arguments is the ceiling of the plan the model can express —
+if the only thing it can pass in is a question string, it cannot express an intermediate
+intent such as "first check whether `refund` has an `amount` column". It can only accept a
+pre-assembled context, and it has no way to notice that a table is missing.
 
-`app/planner.py` 把「要正确回答这个问题，得先看什么」从循环里提出来，变成一次
-调用产出的结构化对象，再按依赖顺序执行：
+The `generate_sql` tool was removed: it called the LLM internally, which meant nesting a
+sub-call inside the main loop, while writing SQL is exactly what the main model should do
+once it holds the schema. The main model now hands SQL straight to `execute_sql` — one
+nested call and one round trip fewer. The single-table fast path still uses its own
+generation call, because that is a hard-coded pipeline that never enters the tool loop.
+
+### Explicit planning (S2, off by default)
+
+`app/planner.py` lifts "what do I need to look at to answer this correctly" out of the
+loop and turns it into a structured object produced by a single call, then executed in
+dependency order:
 
 ```json
 {"steps": [{"id": "s1", "tool": "describe_table", "args": {"table": "orders"},
-            "deps": [], "goal": "确认订单表的金额与状态字段"}]}
+            "deps": [], "goal": "confirm the amount and status columns of orders"}]}
 ```
 
-四条约束（都是被具体失败模式逼出来的）：
+Four constraints, each forced by a concrete failure mode:
 
-- **只接受 JSON + Pydantic**。自由文本计划没法校验，而校验是显式计划相对隐式循环的
-  硬收益：未知工具、缺必填参数、依赖成环、超步数都在跑之前拦下，不用等一次调用失败。
-- **计划只覆盖检索，不含写 SQL**。SQL 要看 DDL 才能写，而计划是在看 DDL 之前产出的；
-  让 planner 直接写 SQL 等于要求它先猜表结构。
-- **表名不存在不拦**。那是事实错误，`describe_table` 会返回候选让模型自己改；在计划层
-  硬拦，反而把一个可恢复的幻觉变成一次直接失败。
-- **执行完仍回到工具循环**。计划漏了表，模型还能自己补；计划不可用就回退，只多一次
-  规划调用，不是单点故障。计划结果会作为 system 消息喂给循环，否则模型会把查过的表再查一遍。
+- **JSON + Pydantic only.** A free-text plan cannot be validated, and validation is the
+  hard benefit of explicit planning over an implicit loop: unknown tools, missing required
+  arguments, dependency cycles and step overflow are all rejected before anything runs,
+  instead of after a call fails.
+- **The plan covers retrieval only, never SQL writing.** SQL needs the DDL, and the plan is
+  produced before the DDL is seen; asking the planner to write SQL means asking it to guess
+  the schema first.
+- **A non-existent table name is not rejected.** That is a factual error, and
+  `describe_table` returns candidates so the model can correct itself. Hard-rejecting it at
+  the planning layer turns a recoverable hallucination into an outright failure.
+- **Execution still returns to the tool loop.** If the plan missed a table, the model can
+  fetch it; if the plan is unusable, it falls back, costing one planning call rather than
+  becoming a single point of failure. Plan results are fed to the loop as a system message,
+  otherwise the model re-queries tables it already looked at.
 
-配置：`PLANNER_MODE=off|auto|always`（默认 off）、`PLANNER_MAX_STEPS=6`（默认）。
-规划用 `reasoning_effort=high`，执行步仍是 `minimal`——整条链路只放开这一处。
-**默认 off 是刻意的**：计划路径多一次 LLM 调用，收益必须先用
-`python scripts/evaluate.py --mode P` 与 D 版对比，而不是「看起来更像 agent」就上线。
+Configuration: `PLANNER_MODE=off|auto|always` (default `off`), `PLANNER_MAX_STEPS=6`
+(default). Planning runs with `reasoning_effort=high` while execution steps stay at
+`minimal` — the only place in the chain where reasoning effort is raised.
+**Off by default is deliberate**: the planning path costs one extra LLM call, and its
+benefit has to be demonstrated with `python scripts/evaluate.py --mode P` against mode D,
+not shipped because it "looks more like an agent".
 
-**语义层（QuerySpec）：指标 / 维度 / 过滤 / 时间，一份可校验的表示**
+### Semantic layer (QuerySpec)
 
-检索层只回答「该看哪张表」，生成层只看到 DDL 和口径文本，两者之间原本没有
-「这句话要算哪个指标、按什么维度、哪段时间、取前几名」的表示。这些语义全部漂在
-自然语言里，由模型每轮自己悟，直接导致三件事做不成：结果无法校验、多轮无法继承、
-计划无法分解。
+The retrieval layer only answers "which tables should I look at", and the generation layer
+only sees DDL and metric text. Nothing between them represented *which metric this
+sentence computes, along which dimension, over what period, how many rows* — all of it
+floated in natural language and was re-inferred by the model every turn. That makes three
+things impossible: results cannot be validated, multi-turn state cannot be inherited, and
+plans cannot be decomposed.
 
-`app/semantics.py` 把它变成 `QuerySpec`：
+`app/semantics.py` turns it into a `QuerySpec`:
 
 ```
 intent / metric / dimensions / filters / time / order_by / limit / warnings
 ```
 
-解析策略是**词典优先、LLM 兜底、白名单收口**：词表能定的直接定（可复现、零成本）；
-只有「看起来像分析问题但一个字都没命中」时才问一次模型，且它给的指标名必须存在于
-`metrics.yaml`、维度名必须存在于 `dimensions`，否则整份结果丢弃。
+Parsing is **dictionary first, LLM as fallback, whitelist as the gate**: whatever the
+vocabulary can settle is settled (reproducible, free); the model is consulted only when a
+question looks analytical but matched nothing, and its output is discarded entirely unless
+the metric name exists in `metrics.yaml` and the dimension name exists in `dimensions`.
 
-三个消费点：
-
-| 消费点 | 用法 |
-|---|---|
-| 检索 | 指标的依赖表 + 维度表作为 `anchor_tables`，认出「客单价」就不该漏掉 `orders` |
-| 生成 | 渲染成一段 system 消息：指标口径、维度列、时间区间、Top-N。口径不再由模型自己认 |
-| 规划 | 计划围绕 spec 展开；`compare/trend/ratio/distribution` 额外给一段分解提示 |
-
-几个刻意的取舍：
-
-- **不确定的标成待确认，不猜**。「只看英国的」只知道值不知道字段，渲染成
-  `「英国」（字段待确认）`，让模型先 `sample_column` 核对——猜错过滤条件给出的
-  是「数字看着合理但算错」，这是 NL2SQL 最贵的失败模式。
-- **时间锚点可配**（`SEMANTIC_TIME_ANCHOR`）。演示库截止 2011-12-09，锚当天的话
-  「上月」永远空集；默认 `data` 锚数据最后一天，接真实业务库改 `today`。
-- **没听懂就反问**。只有当表名、列名、注释里一个字都对不上时才反问
-  （`clarify=true`），避免把「有多少订单」这种正常问题也拦下来。
-- **一个开关可回滚**：`SEMANTIC_PARSE=false` 时解析结果为空，行为回到纯文本链路。
-
-**多步能力（S4）：探路查询，不是数据管道**
-
-计划里多了一种步骤 `query_sql`，但它的用途被刻意压窄了：**只摸清数据形状，
-不算最终答案**。三种正当用法——确认量级（`COUNT(*)`）、确认取值集合
-（`GROUP BY … LIMIT 10`）、确认时间范围（`MIN/MAX`）。
-
-为什么不做「多段 SQL 串起来」：
-
-- 运行时是**只读账号**，`CREATE TEMPORARY TABLE` 会被 `validate_sql` 拦掉，
-  中间结果没有地方落成表再 join 回去；
-- 产物必须是**一条**可展示、可复核的 SQL。计划阶段算出的数字没有 SQL 可看，
-  用户没法核对；
-- 真需要多段聚合，正确做法是让主模型把子查询合成 CTE 写进那一条 SQL。
-
-所以中间结果只以「事实」形态进上下文（`[子查询 q1] … 单个值 36594`），
-供模型判断，不参与数据传递。三条实现上的线：
-
-- **两个预算独立**：`PLANNER_MAX_STEPS` 只数检索步，`PLANNER_MAX_QUERIES`
-  （默认 2）单独数查询步。合并计数会让「多查一次数据」吃掉「多看一张表」的名额，
-  而漏表的代价比少一次探路高得多。
-- **失败不中断**：探路查询挂了只丢一步事实，其它检索照跑；失败结果标成
-  「不是事实，不要引用」——「执行失败」和「查出 0 行」在文本上太像，
-  不显式区分，模型会把「查不了」当成「库里没有」。
-- **中间结果不进 `result`**：只有最终那条 SQL 的结果会返回给前端，
-  否则图表会画成探路查询的数字。
-
-重规划路径（S3）**不允许** `query_sql`：失败后最缺的是表结构，而查数据本身也可能
-失败，会让补救路径多一个出错点。`max_queries=0` 在校验层直接拒掉，不用另写过滤。
-
-**失败分类（S3）：先判断该修 SQL 还是该补信息**
-
-`repair_sql` 的前提是「计划对、SQL 错」。但最贵的一类失败恰好不是：检索漏了
-`orders`，SQL 里根本没有那张表可 JOIN，这时把 `Unknown column 'amount'` 改成别的
-列名能跑通，数字仍然是错的——修的是写法，缺的是信息。
-
-`app/failure.py` 把失败分成三族，纯映射、不调模型：
-
-| 族 | 典型错误 | 动作 |
-|---|---|---|
-| `execution` | 语法错、类型错、超时、被安全校验拦、同名列没加别名、缺 GROUP BY / Top-N | `repair_sql` 定向改 SQL（上限 2 次） |
-| `information` | 表不存在、列不存在、结果为空、比率越界、口径不明 | 重规划补检索（上限 `MAX_REPLANS`，默认 1） |
-| `none` | 只读账号无权限 | 直接止损，让模型如实说明，不再白烧修复次数 |
-
-重规划与 S2 共用 `parse / validate / execution_order`，产出的仍是一份只含检索工具的
-计划，区别只在输入多了两样：**失败原因**和**已经 describe 过的表**。不给失败原因，
-planner 只能把原计划再产一遍；不给已看过的表，它会先重复查表——重规划就退化成一次
-更贵的重试。补到的结构会拼进工具结果并累积进上下文，模型下一轮据此重写。
-分类结果落在 trace 的 `steps[].failure` 里，响应带 `replans` 计数。
-
-**多轮对话：四层继承，缺一层就退化成单轮**
-
-多轮的难点不是「记住上文」，而是**继承什么**。四层各管一件事，每层失效的症状都不一样：
-
-| 层 | 继承的东西 | 缺了会怎样 |
-|---|---|---|
-| 指代消解 `rewrite.py` | 把「那它的复购率呢」补全成独立问句 | 检索和生成都拿到半句话，选错表 |
-| 语义继承 `semantics.resolve` | 上一轮的 `QuerySpec` 当基底合并 | 换指标可以，加过滤条件会丢 |
-| SQL 继承 `prev_sql` | 上一轮那条能跑的 SQL 注入生成提示 | 每轮从零重写，改一处要重写整句 |
-| 表锚定 `anchor_tables` | 上一轮用过的表强制并入检索候选 | 追问字面没有表名，检索选不到那张表 |
-
-第四层是实测补上的，起因是一组反直觉的结果：`prev_sql` 已经进了生成提示，
-但**带不带它，产出的 SQL 完全相同**。查下去发现根因不在生成侧——
-追问「只看英国的」字面里没有表名，检索按打分排不到 `orders`，上下文里根本没有这张表；
-模型看到 `prev_sql` 提到一张「不存在的表」，只能判定它不可用，另起炉灶。
-
-锚定表的两条约束都是为了不引入新问题：
-
-- **只保证在场，不参与排序**。让它参与打分，一张上一轮用过但本轮无关的表会把真正
-  该选的表挤出去——这和「列同义词参与选表导致漏表」是同一类错误。
-- **不裁列**（`slice_ddl(full_tables=...)`）。裁掉一列，模型会以为上一轮那个字段不存在，
-  于是放弃增量修改。省下几十 token，换来一次全量重写。
-
-`anchor_tables` 默认 `None` 时检索行为与改动前逐字节一致，单轮评估不受影响。
-
-## 技术栈
-
-| 层        | 选型                                  | 说明                                |
-| -------- | ----------------------------------- | --------------------------------- |
-| LLM      | 火山方舟 Doubao-Seed-Evolving             | 兼容 OpenAI SDK，支持 Function Calling |
-| 语言       | Python 3.10+                        | 本地用 3.10.9 验证                      |
-| Agent 编排 | 原生 OpenAI tools API + 手写 Agent Loop | 不用 LangChain，编排逻辑完全可控               |
-| Web 框架   | FastAPI                             | Swagger 自动文档                      |
-| 数据库      | MySQL 8.0                           | UCI Online Retail II 真实电商数据，12 张表 |
-| SQL 校验   | sqlglot                             | AST 白名单、防注入、自动 LIMIT              |
-| 缓存       | Redis                               | 语义缓存，不可用时自动降级                     |
-| 鉴权       | JWT (pyjwt)                         | 登录换 token，接口级依赖校验                 |
-| 前端       | 原生 JS + ECharts（本地内置）               | 表格 + 折线/柱状/数字卡片                   |
-| 测试       | pytest                              | 覆盖语义层 / 检索 / 原子工具 / 计划 / 多步 / 失败分类 / 结果校验 / 鉴权 / 缓存 / 会话 / 图表 / 多轮 |
-| 部署       | Docker Compose（app + mysql + redis）  | 本地无 Docker 也可跑                    |
-
-## 快速开始（本地）
-
-### 1. 初始化数据库
-
+```mermaid
+flowchart LR
+    Q["Question"] --> PARSE["semantics.py<br/>dictionary first, LLM fallback,<br/>whitelist gate"]
+    PARSE --> SPEC["QuerySpec<br/>intent / metric / dimensions<br/>filters / time / order_by / limit"]
+    SPEC --> R["Retrieval<br/>metric and dimension tables<br/>become anchor_tables"]
+    SPEC --> G["Generation<br/>rendered as a system message:<br/>metric definition, dimension column,<br/>time range, Top-N"]
+    SPEC --> P["Planning<br/>the plan is built around the spec;<br/>compare / trend / ratio / distribution<br/>get a decomposition hint"]
 ```
-# 编辑 .env，填写：
-#   DB_ADMIN_PASSWORD=你的 MySQL root 密码
-#   LLM_API_KEY=你的火山方舟 API Key（模型默认 Doubao-Seed-Evolving）
-#   AUTH_PASS=登录密码（留空则关闭鉴权）
+
+Deliberate trade-offs:
+
+- **Uncertain values are marked as unconfirmed, not guessed.** "Only the UK" gives a value
+  but not a column; it is rendered with a `field unconfirmed` marker so the model samples the
+  column first. A wrong filter produces numbers that look plausible and are wrong — the
+  most expensive failure mode in NL2SQL.
+- **The time anchor is configurable** (`SEMANTIC_TIME_ANCHOR`). The demo dataset ends on
+  2011-12-09; anchored to today, "last month" would always be empty. It defaults to `data`
+  (the last day present in the data); switch it to `today` for a live business database.
+- **Ask back when nothing matches.** A clarifying question is only asked when not a single
+  token matches a table name, column name or comment (`clarify=true`), so ordinary
+  questions like "how many orders are there" are not blocked.
+- **One switch rolls it back**: with `SEMANTIC_PARSE=false` the parse result is empty and
+  behaviour returns to the plain-text chain.
+
+### Multi-step (S4): probing queries, not a data pipeline
+
+Plans may contain a `query_sql` step, but its purpose is deliberately narrow: **learn the
+shape of the data, never compute the final answer**. Three legitimate uses — confirm
+magnitude (`COUNT(*)`), confirm the value set (`GROUP BY … LIMIT 10`), confirm the time
+range (`MIN/MAX`).
+
+Why not chain several SQL statements:
+
+- The runtime account is **read-only**, so `CREATE TEMPORARY TABLE` is rejected by
+  `validate_sql`; intermediate results have nowhere to land and be joined back.
+- The deliverable must be **one** SQL statement that can be shown and reviewed. Numbers
+  computed during planning have no SQL to inspect, so the user cannot verify them.
+- When multi-stage aggregation really is needed, the right move is for the main model to
+  fold the subqueries into CTEs inside that single statement.
+
+Intermediate results therefore enter the context only as facts
+(`[subquery q1] … single value 36594`) for the model to reason about; they never carry
+data. Three implementation lines:
+
+- **Two independent budgets**: `PLANNER_MAX_STEPS` counts retrieval steps only, while
+  `PLANNER_MAX_QUERIES` (default 2) counts probe queries separately. Merging them would let
+  "probe the data once more" eat the budget for "look at one more table", and a missing
+  table costs far more than a missing probe.
+- **A failed probe does not abort the plan**: only that one fact is dropped and the rest of
+  the retrieval continues. The failure is labelled "not a fact, do not cite" — "execution
+  failed" and "0 rows" look too similar in text, and without an explicit distinction the
+  model reads "cannot query" as "not in the database".
+- **Intermediate results never enter `result`**: only the final statement's rows are
+  returned to the frontend, otherwise the chart would plot the probe's numbers.
+
+The re-planning path (S3) **does not allow** `query_sql`: after a failure what is missing is
+schema, and querying data can itself fail, adding a new failure point to the recovery path.
+`max_queries=0` is rejected at the validation layer, so no extra filter is needed.
+
+### Failure classification (S3)
+
+`repair_sql` assumes "the plan was right, the SQL was wrong". The most expensive failures
+are exactly the ones where that does not hold: retrieval missed `orders`, so the SQL has no
+such table to join; rewriting `Unknown column 'amount'` into another column name makes the
+query run while the numbers stay wrong — the syntax was fixed, the information was missing.
+
+`app/failure.py` splits failures into three families, pure mapping, no model call:
+
+| Family | Typical errors | Action |
+| --- | --- | --- |
+| `execution` | Syntax error, type error, timeout, blocked by the safety check, ambiguous column without alias, missing GROUP BY / Top-N | `repair_sql` rewrites the SQL (max 2 attempts) |
+| `information` | Table not found, column not found, empty result, ratio out of range, unclear metric definition | Re-plan retrieval (max `MAX_REPLANS`, default 1) |
+| `none` | The read-only account lacks permission | Stop and let the model say so honestly, instead of burning repair attempts |
+
+Re-planning shares `parse / validate / execution_order` with S2 and still produces a
+retrieval-only plan. The only difference is two extra inputs: **the failure reason** and
+**the tables already described**. Without the reason, the planner just reproduces the
+original plan; without the list of tables already seen, it starts by re-querying them — and
+re-planning degenerates into a more expensive retry. Newly fetched schema is merged into the
+tool results and accumulates in the context, so the model rewrites on the next turn. The
+classification is recorded in `steps[].failure` of the trace, and the response carries a
+`replans` counter.
+
+### Multi-turn: four layers of inheritance
+
+The hard part of multi-turn is not remembering the conversation, it is deciding **what to
+inherit**. Each layer owns one thing, and each fails with a different symptom:
+
+| Layer | What it inherits | Symptom when missing |
+| --- | --- | --- |
+| Reference resolution `rewrite.py` | Expands "what about its repurchase rate" into a standalone question | Retrieval and generation receive half a sentence and pick the wrong tables |
+| Semantic inheritance `semantics.resolve` | The previous `QuerySpec` as the base to merge into | Changing the metric works, adding a filter silently drops |
+| SQL inheritance `prev_sql` | The previous working SQL, injected into the generation prompt | Every turn rewrites from scratch; changing one thing means rewriting everything |
+| Table anchoring `anchor_tables` | Tables used last turn are force-merged into the retrieval candidates | A follow-up contains no table name, so retrieval never selects that table |
+
+The fourth layer was added from measurements, after a counter-intuitive result: `prev_sql`
+was already in the generation prompt, yet **the produced SQL was identical with and without
+it**. The root cause was not on the generation side — a follow-up like "only the UK"
+contains no table name, so retrieval never ranked `orders` into the context; the model saw
+`prev_sql` mentioning a table that "does not exist", concluded it was unusable, and started
+over.
+
+Both constraints on anchored tables exist to avoid introducing new problems:
+
+- **Guarantee presence, never ranking.** If anchored tables participated in scoring, a table
+  used last turn but irrelevant now would push out the table that should be selected — the
+  same class of error as "column synonyms participating in table selection cause missed
+  tables".
+- **No column trimming** (`slice_ddl(full_tables=...)`). Drop one column and the model
+  concludes the field from last turn does not exist, so it abandons incremental edits.
+  Saving a few dozen tokens costs a full rewrite.
+
+With `anchor_tables` left at its default `None`, retrieval behaves byte-for-byte as before,
+so single-turn evaluation is unaffected.
+
+## Tech Stack
+
+| Layer | Choice | Notes |
+| --- | --- | --- |
+| LLM | Any OpenAI-compatible endpoint with tool calling | `.env.example` defaults to Volcano Ark (`doubao-seed-evolving`); the evaluation below was run with `glm-5.3-flashx` |
+| Language | Python 3.10+ | Verified locally on 3.10.9 |
+| Agent orchestration | Native OpenAI tools API + hand-written agent loop | No LangChain; the orchestration logic is fully controllable |
+| Web framework | FastAPI | Automatic Swagger docs |
+| Database | MySQL 8.0 | Real e-commerce data from UCI Online Retail II, 12 tables |
+| SQL validation | sqlglot | AST whitelist, injection defence, automatic LIMIT |
+| Cache | Redis | Semantic cache, degrades automatically when unavailable |
+| Auth | JWT (pyjwt) | Login exchanges credentials for a token; endpoint-level dependency |
+| Frontend | Vanilla JS + ECharts (vendored locally) | Table + line / bar / number card |
+| Tests | pytest | Covers semantic layer, retrieval, atomic tools, planning, multi-step, failure classification, result checking, auth, cache, sessions, charts, multi-turn |
+| Deployment | Docker Compose (app + mysql + redis) | Also runs locally without Docker |
+
+## Quick Start
+
+### 1. Initialize the database
+
+```bash
+# Edit .env and fill in:
+#   DB_ADMIN_PASSWORD=your MySQL root password
+#   LLM_API_KEY=your LLM API key (model defaults to doubao-seed-evolving)
+#   AUTH_PASS=login password (leave empty to disable authentication)
 
 python -m venv .venv
+# Windows:
 .\.venv\Scripts\Activate.ps1
+# macOS / Linux:
+source .venv/bin/activate
+
 pip install -r requirements.txt
 
-# 建库建表 + 只读账号授权（表结构说明见 data/SHOP_DATASET.md）
+# Create the schema and the read-only account (see data/SHOP_DATASET.md for the tables)
 mysql -uroot -p < data/init_shop.sql
-# 灌入真实数据（UCI Online Retail II，约 3.7 万订单 / 80 万条明细）
+# Load the real data (UCI Online Retail II, ~37k orders / ~800k line items)
 python scripts/import_online_retail.py
 ```
 
-### 2. （可选）启动 Redis
+### 2. (Optional) Start Redis
 
-```
+```bash
 redis-server --port 6379
-# 没装也行：缓存会自动降级为关闭
+# Optional: without it the cache degrades to disabled
 ```
 
-### 3. 启动服务
+### 3. Run the service
 
-```
+```bash
 uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
-* 查询界面：<http://127.0.0.1:8000>
-* Swagger 文档：<http://127.0.0.1:8000/docs>
-* 健康检查：<http://127.0.0.1:8000/health>
+- Query UI: <http://127.0.0.1:8000>
+- Swagger docs: <http://127.0.0.1:8000/docs>
+- Health check: <http://127.0.0.1:8000/health>
 
-### 4. 鉴权后查数
+### 4. Query with authentication
 
-```
-# 1) 登录拿 token
-curl -X POST http://127.0.0.1:8000/api/login -H "Content-Type: application/json" `
-  -d '{"username":"admin","password":"你的AUTH_PASS"}'
+```bash
+# 1) Log in to get a token
+curl -X POST http://127.0.0.1:8000/api/login -H "Content-Type: application/json" \
+  -d '{"username":"admin","password":"your AUTH_PASS"}'
 
-# 2) 带 token 查数
-curl -X POST http://127.0.0.1:8000/api/query -H "Content-Type: application/json" `
-  -H "Authorization: Bearer <token>" `
-  -d '{"question":"按月统计销售额","session_id":"可选，追问时沿用"}'
-```
-
-> `AUTH_PASS` 为空时鉴权关闭，`/api/query` 可匿名调用（仅建议内网调试用）。
-
-### Docker Compose 部署
-
-```
-cp .env.example .env   # 填好 LLM_API_KEY / DB_ADMIN_PASSWORD / AUTH_PASS / JWT_SECRET
-docker compose up -d   # mysql 首启自动执行 data/init_shop.sql 建库建表
-docker compose exec app python scripts/import_online_retail.py   # 灌入 UCI 交易数据
+# 2) Query with the token
+curl -X POST http://127.0.0.1:8000/api/query -H "Content-Type: application/json" \
+  -H "Authorization: Bearer <token>" \
+  -d '{"question":"monthly sales","session_id":"optional, reuse it for follow-ups"}'
 ```
 
-## 接口一览
+> When `AUTH_PASS` is empty, authentication is disabled and `/api/query` can be called
+> anonymously (only recommended for internal debugging).
 
-| 方法   | 路径                   | 鉴权 | 说明                                |
-| ---- | -------------------- | -- | --------------------------------- |
-| POST | `/api/login`         | 否  | 账号密码换 JWT（有效期 1 天）                |
-| POST | `/api/query`         | 是  | 自然语言查数，返回结论 + SQL + 结果表 + 图表 + trace |
-| POST | `/api/session/reset` | 是  | 清空会话历史                            |
-| GET  | `/api/schema`        | 否  | 数据库 Schema 概览                     |
-| GET  | `/api/cache/stats`   | 否  | 缓存命中率统计                           |
-| GET  | `/api/session/stats` | 否  | 会话数量与容量                           |
-| GET  | `/health`            | 否  | 数据库 / LLM / Redis / 鉴权 状态         |
+### Docker Compose
 
-## 项目结构
+```bash
+cp .env.example .env   # fill in LLM_API_KEY / DB_ADMIN_PASSWORD / AUTH_PASS / JWT_SECRET
+docker compose up -d   # MySQL runs data/init_shop.sql on first start
+docker compose exec app python scripts/import_online_retail.py   # load the UCI data
+```
+
+## API
+
+| Method | Path | Auth | Description |
+| --- | --- | --- | --- |
+| POST | `/api/login` | No | Exchange credentials for a JWT (valid for 1 day) |
+| POST | `/api/query` | Yes | Natural-language query; returns answer + SQL + result table + chart + trace |
+| POST | `/api/session/reset` | Yes | Clear the session history |
+| GET | `/api/schema` | No | Database schema overview |
+| GET | `/api/cache/stats` | No | Cache hit statistics |
+| GET | `/api/session/stats` | No | Session count and capacity |
+| GET | `/health` | No | Database / LLM / Redis / auth status |
+
+## Project Structure
 
 ```
 nl2sql-agent/
 ├── app/
-│   ├── main.py              # FastAPI 入口：登录、查数、会话、统计
-│   ├── agent.py             # 编排入口：单表快速路径 / 显式计划 / Function Calling Loop
-│   ├── semantics.py         # 语义层：问题 -> QuerySpec（指标/维度/过滤/时间/Top-N）
-│   ├── planner.py           # 显式计划：产出可校验的检索步骤，按依赖执行
-│   ├── schema_tools.py      # 原子检索工具：list_tables / describe_table / get_metric / sample_column
-│   ├── schema_retriever.py  # Schema 检索：语义层同义词打分 + 锚定表并入
-│   ├── schema_kb.py         # DDL 知识库（真实外键 / JOIN 闭包 / 按检索词切片）
-│   ├── sql_tools.py         # sqlglot AST 安全校验 + 执行 + 结果序列化
-│   ├── failure.py           # 失败分类：执行类 / 信息类 / 无解
-│   ├── repair.py            # 按错误类型定向改 SQL
-│   ├── result_check.py      # 结果自检 + 逐值比对（评估与运行时共用）
-│   ├── chart.py             # 图表类型判定 + 图表数据构造
-│   ├── cache.py             # Redis 语义缓存（可降级）
-│   ├── auth.py              # JWT 签发与校验
-│   ├── session.py           # 多轮会话（LRU + TTL，存 history / sql / spec）
-│   ├── rewrite.py           # Query Rewrite 指代消解
-│   ├── llm.py               # LLM 客户端（OpenAI SDK 兼容）
-│   ├── db.py                # 只读账号连接
-│   ├── config.py            # pydantic-settings 配置
-│   ├── schemas.py           # Pydantic 模型
+│   ├── main.py              # FastAPI entry: login, query, sessions, stats
+│   ├── agent.py             # Orchestration: fast path / explicit plan / function calling loop
+│   ├── semantics.py         # Semantic layer: question -> QuerySpec (metric/dimension/filter/time/Top-N)
+│   ├── planner.py           # Explicit plan: validated retrieval steps, executed by dependency
+│   ├── schema_tools.py      # Atomic retrieval tools: list_tables / describe_table / get_metric / sample_column
+│   ├── schema_retriever.py  # Schema retrieval: semantic-layer synonym scoring + anchored tables
+│   ├── schema_kb.py         # DDL knowledge base (real foreign keys / JOIN closure / slicing by query terms)
+│   ├── sql_tools.py         # sqlglot AST safety check + execution + result serialization
+│   ├── failure.py           # Failure classification: execution / information / none
+│   ├── repair.py            # Targeted SQL rewrite by error type
+│   ├── result_check.py      # Result self-check + value-by-value comparison (shared by evaluation and runtime)
+│   ├── chart.py             # Chart type decision + chart data construction
+│   ├── cache.py             # Redis semantic cache (degradable)
+│   ├── auth.py              # JWT issuing and verification
+│   ├── session.py           # Multi-turn sessions (LRU + TTL, stores history / sql / spec)
+│   ├── rewrite.py           # Query rewrite: reference resolution
+│   ├── llm.py               # LLM client (OpenAI SDK compatible)
+│   ├── db.py                # Read-only account connection
+│   ├── config.py            # pydantic-settings configuration
+│   ├── schemas.py           # Pydantic models
 │   └── static/
-│       ├── index.html       # 查询界面（图表 / 表格 / 工具链 trace）
-│       ├── login.html       # 登录页
-│       └── vendor/echarts.min.js  # 内置 ECharts，离线可用
+│       ├── index.html       # Query UI (chart / table / tool trace)
+│       ├── login.html       # Login page
+│       └── vendor/echarts.min.js  # Vendored ECharts, works offline
 ├── data/
-│   ├── init_shop.sql        # 建库建表（12 张表）+ 只读账号授权（当前使用）
-│   ├── SHOP_DATASET.md      # 数据集说明：字段来源（真实/派生/模拟）、已知脏数据
-│   ├── metrics.yaml         # 语义层：指标口径 / 同义词 / 历史 SQL
-│   ├── schema_kb.json       # 表结构快照（scripts/build_schema_kb.py 重建）
-│   └── init.sql             # 历史：旧 nl2sql_demo 5 表，已停用，勿执行
+│   ├── init_shop.sql        # Schema (12 tables) + read-only account grants (current)
+│   ├── SHOP_DATASET.md      # Dataset notes: field provenance (real / derived / simulated), known dirty data
+│   ├── metrics.yaml         # Semantic layer: metric definitions / synonyms / historical SQL
+│   ├── schema_kb.json       # Schema snapshot (rebuild with scripts/build_schema_kb.py)
+│   └── init.sql             # Legacy: the old 5-table nl2sql_demo, deprecated, do not run
+├── docs/
+│   ├── PROMPTS.md           # Prompt design notes
+│   ├── eval_report.md       # Latest evaluation report (no result rows)
+│   ├── README.zh-CN.md      # Chinese README
+│   └── screenshots/         # Demo screenshots used in this README
 ├── tests/
 │   ├── conftest.py
-│   ├── test_set.json        # 60 条评估集（easy 21 / medium 23 / hard 16），按 nl2sql_shop 编写
-│   └── test_*.py            # 检索 / 知识库 / SQL 校验 / 结果判定 / 编排 / 快速路径 / 多轮 /
-│                            # 语义层 / 原子工具 / 计划 / 多步 / 失败分类 / 缓存 / 鉴权 / 会话 / 图表
+│   ├── test_set.json        # 60-case evaluation set (easy 21 / medium 23 / hard 16), written against nl2sql_shop
+│   └── test_*.py            # retrieval / knowledge base / SQL validation / result judging / orchestration /
+│                            # fast path / multi-turn / semantic layer / atomic tools / planning / multi-step /
+│                            # failure classification / cache / auth / sessions / charts
 ├── scripts/
-│   ├── import_online_retail.py  # 灌入 UCI Online Retail II → 12 表
-│   ├── build_schema_kb.py   # 重建 data/schema_kb.json
-│   ├── evaluate.py          # 消融评估 A/C/D（逐值比对口径）
-│   ├── self_check.py        # 全量自检
-│   └── init_db.py           # 历史：旧 nl2sql_demo 灌数脚本，已停用
-├── .env.example / .env      # 配置（.env 不入库）
+│   ├── import_online_retail.py  # Load UCI Online Retail II into 12 tables
+│   ├── build_schema_kb.py   # Rebuild data/schema_kb.json
+│   ├── evaluate.py          # Ablation evaluation A/C/D (value-by-value metric)
+│   ├── self_check.py        # Full self-check
+│   └── init_db.py           # Legacy: seeding script for the old nl2sql_demo, deprecated
+├── .env.example / .env      # Configuration (.env is not committed)
 ├── requirements.txt
 ├── Dockerfile / docker-compose.yml / .dockerignore
+├── LICENSE
 └── README.md
 ```
 
-## 安全执行（多层防御）
+## Safe Execution
 
-1. **AST 白名单**：sqlglot 解析，只允许 SELECT，拒绝一切写语句与多语句
-2. **危险函数拦截**：SLEEP / BENCHMARK / LOAD_FILE / GET_LOCK 等
-3. **自动 LIMIT**：无 LIMIT 的查询自动补 `LIMIT 1000`
-4. **只读账号**：运行时用 `nl2sql_readonly`，仅有 SELECT 权限（校验被绕过也写不了库）
-5. **超时保护**：连接 5s / 读 10s
-6. **接口鉴权**：`/api/query` 需 Bearer token，账号密码用常量时间比较
+Defense in depth — six independent layers:
 
-## 错误自恢复
+1. **AST whitelist**: sqlglot parses the statement; only SELECT is allowed, every write statement and multi-statement input is rejected
+2. **Dangerous function blocking**: SLEEP / BENCHMARK / LOAD_FILE / GET_LOCK and friends
+3. **Automatic LIMIT**: queries without one get `LIMIT 1000`
+4. **Read-only account**: the runtime uses `nl2sql_readonly`, which only has SELECT — even if validation were bypassed, nothing can be written
+5. **Timeout protection**: 5s connect / 10s read
+6. **Endpoint authentication**: `/api/query` requires a Bearer token; credentials are compared in constant time
 
-| 错误类型  | 修复策略                         |
-| ----- | ---------------------------- |
-| 语法错误  | 根据报错位置重写                     |
-| 表不存在  | 模糊匹配真实表名（包含 + 编辑距离）          |
-| 字段不存在 | 候选字段召回 + 同义词映射（metrics.yaml） |
-| 歧义列   | 提示加表别名                       |
-| 超时    | 简化查询                         |
+## Error Self-Recovery
 
-重写时拼入：原问题 + 错误类型 + 相关 DDL + 上次 SQL，最多 2 次，仍失败返回"无法理解，请换个问法"。
+| Error type | Repair strategy |
+| --- | --- |
+| Syntax error | Rewrite based on the reported position |
+| Table not found | Fuzzy-match real table names (substring + edit distance) |
+| Column not found | Recall candidate columns + synonym mapping (`metrics.yaml`) |
+| Ambiguous column | Prompt to add a table alias |
+| Timeout | Simplify the query |
 
-## 工程细节
+The rewrite prompt includes the original question, the error type, the relevant DDL and the
+previous SQL. At most 2 attempts; if it still fails, the agent answers that it cannot
+understand and asks for a different phrasing.
 
-**缓存 key 怎么设计？** `nl2sql:v1:` + 归一化问题（小写、去空白、去标点）。带版本前缀，提示词或生成逻辑大改时升版本即可整体失效；只缓存成功回答，失败不缓存；Redis 连不上时 1s 超时 + 30s 冷却后降级为无缓存。
+## Engineering Notes
 
-**为什么多轮不走缓存？** 追问的答案依赖上文，同一个"它的复购率"在不同会话里指代不同实体，用原问题当 key 会串味。因此只对首轮问题启用缓存。
+**How is the cache key designed?** `nl2sql:v1:` plus the normalized question (lowercased,
+whitespace and punctuation stripped). The version prefix means a prompt or generation
+change invalidates everything by bumping one string. Only successful answers are cached,
+never failures. If Redis is unreachable, a 1s timeout plus a 30s cooldown degrades the
+cache to disabled.
 
-**指代消解为什么单独一步？** 检索和 SQL 生成都需要"完整、无指代"的问题；把历史直接塞进工具循环会污染工具调用上下文、抬高 token 成本。先用一次轻量调用把问题收敛成独立问句，后续链路只处理这一句。
+**Why do follow-up turns skip the cache?** A follow-up depends on the conversation: the
+same "its repurchase rate" refers to different entities in different sessions, so keying on
+the raw question would cross-contaminate answers. The cache is therefore enabled for
+first-turn questions only.
 
-**鉴权为什么做成依赖？** `Depends(auth.require_user)` 让新增受保护接口只加一行；token 只放 `sub` + 过期时间，不放权限等易变信息。
+**Why is reference resolution a separate step?** Both retrieval and SQL generation need a
+complete, reference-free question. Stuffing the history into the tool loop pollutes the
+tool-call context and raises token cost. One lightweight call collapses the question into a
+standalone sentence, and the rest of the chain handles only that sentence.
 
-**结果为什么要归一化？** MySQL 的 DECIMAL 返回 `Decimal`、DATETIME 返回 `datetime`，既无法 JSON 序列化返回给前端，也写不进 Redis（`json.dumps` 抛异常）。
+**Why is authentication a dependency?** `Depends(auth.require_user)` means a new protected
+endpoint costs one line. The token carries only `sub` and the expiry — no permissions or
+other volatile information.
 
-## 测试
+**Why normalize results?** MySQL returns DECIMAL as `Decimal` and DATETIME as `datetime`,
+neither of which can be JSON-serialized for the frontend or written to Redis
+(`json.dumps` raises).
 
+## Testing
+
+```bash
+python -m pytest -v          # case count is whatever pytest collects
+python scripts/self_check.py # safety whitelist / error classification / retrieval / test set structure
 ```
-python -m pytest -v          # 用例数以 pytest 收集结果为准
-python scripts/self_check.py # 安全白名单 / 错误分类 / 检索 / 测试集结构自检
+
+## Evaluation
+
+```bash
+python scripts/evaluate.py            # 60 cases × 3 modes
+python scripts/evaluate.py --mode D   # full version only
+python scripts/evaluate.py --limit 5  # quick smoke test
 ```
 
-## 消融评估
+| Mode | Configuration | What it measures |
+| --- | --- | --- |
+| A | Bare prompt, ask the LLM directly | Baseline accuracy (table and column name hallucination) |
+| C | A + schema retrieval | Whether retrieval improves accuracy |
+| D | C + agent orchestration + error self-recovery | How much orchestration and self-recovery recover |
 
-```
-python scripts/evaluate.py            # 60 条 × 3 版
-python scripts/evaluate.py --mode D   # 只跑完整版
-python scripts/evaluate.py --limit 5  # 快速冒烟
-```
+Results are written to `evaluation_report.json` (a local run artifact, not committed). The
+most recent complete run is summarized in
+[`docs/eval_report.md`](docs/eval_report.md).
 
-| 版本 | 配置                     | 测什么                  |
-| -- | ---------------------- | -------------------- |
-| A  | 裸 Prompt，直接问 LLM       | 基线准确率（表名列名幻觉）        |
-| C  | A + Schema 检索          | 检索是否提升准确率            |
-| D  | C + Agent 编排 + 错误自恢复   | 编排与自恢复能救回多少比例        |
+### Measured results (nl2sql_shop, 60 cases, 2026-11-28)
 
-结果输出到 `evaluation_report.json`（本地运行产物，不入库）。最近一次完整结果见
-[`docs/eval_report.md`](docs/eval_report.md)。
+> Metric: **result sets equal value by value** (order-insensitive, numeric tolerance 1e-6,
+> plus a ROUND precision tier). Single-mode run of the full version (D), model
+> `glm-5.3-flashx`, 7.3 s per question on average.
 
-### 实测结果（nl2sql_shop，60 条，2026-11-28）
+| Metric | Value | Notes |
+| --- | --- | --- |
+| Executable rate | 100% (60/60) | Every SQL ran; 0 execution failures |
+| **Accuracy (strict)** | **63.3%** (38/60) | Result set equals gold value by value |
+| Accuracy (lenient) | 90.0% (54/60) | Additionally counts 16 cases with extra columns whose values are all correct |
+| Legacy metric (row count only) | 96.7% | **Inflates accuracy by 33.3 percentage points** |
 
-> 判定口径：**结果集逐值一致**（顺序无关、数值容差 1e-6，另有 ROUND 精度容差档）。
-> 完整版（D）单版实测，模型 glm-5.3-flashx，平均 7.3 秒/题。
+By difficulty (strict metric): easy 71.4% (21 cases) / medium 69.6% (23) / hard 43.8% (16).
 
-| 口径 | 数值 | 说明 |
-| -- | -- | -- |
-| 可执行率 | 100%（60/60） | SQL 全部跑通，0 执行失败 |
-| **准确率（严格）** | **63.3%**（38/60） | 结果集与 gold 逐值一致 |
-| 准确率（宽松） | 90.0%（54/60） | 另含「多给列但取值全对」16 条 |
-| 旧口径（仅比行数） | 96.7% | **比严格口径虚高 33.3 个百分点** |
+**Why the value-by-value metric is mandatory**: 24 of the 60 gold results have a single
+row, so `SELECT 1` would be judged correct under a row-count metric. Of the legacy 96.7%,
+33.3 percentage points come from "the row count happened to match while the content was
+wrong" or from extra columns. Tightening the metric puts the real accuracy at 63.3% — a
+number that describes the system better than a flattering 96.7%, and points at where the
+work is (hard cases at 43.8% are the main loss).
 
-按难度分层（严格口径）：easy 71.4%（21 条）/ medium 69.6%（23 条）/ hard 43.8%（16 条）。
+> The A / C / D ablation has not been re-run on `nl2sql_shop` with the value-by-value
+> metric, so no three-way comparison table is given here. `scripts/evaluate.py` runs A/C/D
+> by default; running it yields the separate contributions of retrieval and orchestration.
 
-**为什么必须用逐值口径**：60 条里有 24 条 gold 只有 1 行，一条 `SELECT 1` 就能在
-「行数一致」口径下被判对。旧口径的 96.7% 里，有 33.3 个百分点是「行数碰巧对、
-内容其实错」或「多返回了列」。把口径收紧后真实准确率是 63.3%——这个数字比
-好看的 96.7% 更能说明系统现状，也指明了改进方向（hard 档 43.8% 是主要失分点）。
+## Known Limitations
 
-> A / C / D 三版消融对比尚未在 nl2sql_shop + 逐值口径下重跑，因此本文不给出
-> 三版对比表。`scripts/evaluate.py` 默认跑 A/C/D，跑完可得到检索与编排各自的贡献。
+- **Metric dependencies are still parsed from the `formula` text.** Synonyms already feed
+  scoring (`synonym_targets`), but which table a vocabulary
+  entry maps to depends on whether `_tables_in` recognizes a table inside the formula — and
+  it only recognizes `SUM(orders.amount)` and `FROM orders`. A formula written as a bare
+  column or in plain words (e.g. "orders >= 2") yields no table, so the term maps to
+  nothing. The fix is an explicit `tables:` field per metric, falling back to parsing.
+- **A keyword-matched primary table can still be missed.** Metric dependencies and anchored
+  tables are guaranteed entry (`anchor_tables`), but a primary table matched purely by
+  keyword that falls outside `top_n` cannot be recovered — `join_closure` only adds bridge
+  tables, never primary ones.
+- **The effect of anchored tables is not yet measured.** The code is wired, but an A/B run
+  confirming that the second turn's SQL actually differs from the first has not been done.
+  That is the only evidence that multi-turn is truly connected, so it cannot be called
+  solved before it runs.
+- **The ablation comparison is pending.** Only the single-mode D run is reported above. The
+  A / C / D comparison has not been run on `nl2sql_shop` with the value-by-value metric, so
+  the separate contributions of retrieval and orchestration have no numbers yet.
+- **The single-table fast path has limited coverage.** It only applies to first-turn,
+  single-table, non-debug questions; multi-table questions and follow-ups still go through
+  the agent tool loop, an order of magnitude slower.
+- **Explicit planning is not validated by evaluation.** `planner.py` and `--mode P` are in
+  place, but `PLANNER_MODE` defaults to `off`. Plan validity rate, average steps, and the
+  accuracy/latency delta of P versus D all need a 60-case run before deciding whether to
+  switch to `auto`.
+- **The benefit of failure classification is not quantified.** `failure.py` and re-planning
+  are wired in, but whether D-mode accuracy improved, how many cases re-planning rescued and
+  how many tokens it cost all require a 60-case run. The classification rules themselves may
+  misfire and need a manual review on `steps[].failure`.
+- **Multi-step has no test set.** `query_sql` is wired into planning and orchestration, but
+  all 60 cases are single-hop, so the set structurally cannot answer questions about
+  year-over-year, period-over-period or share-within-Top-N. Without a multi-step test set,
+  whether `PLANNER_MAX_QUERIES=2` should be enabled — and whether it pays off — cannot be
+  answered with numbers. This is the only hard gap left from S4 and the precondition for any
+  multi-step benefit.
+- **The semantic layer only covers concepts already in the vocabulary.** Dimensions come
+  from the `dimensions` section of `metrics.yaml`, metrics from `synonyms`. New jargon still
+  misses; it now degrades to "metric not recognized" instead of silently picking the wrong
+  table. The next step is mining dimension vocabulary out of column comments.
+- **Multi-turn inheritance is decided by whether a field is empty.** Switching metric,
+  adding a filter and changing the time range all work, but a user cannot express *clearing*
+  a condition ("never mind the UK"); it is treated as a new question.
+- **Plans do not yet decompose from the spec.** The spec reaches the planning prompt and
+  `compare/trend/ratio` get a decomposition hint, but plans still only produce "retrieval +
+  probes"; how multiple sub-goals combine into one SQL statement is left to the main model.
+  Mapping sub-goals onto CTEs is the next step.
+- **Session state lives in process memory.** Multi-replica deployment needs Redis.
 
+## License
 
-## 已知改进项
-
-* **指标依赖表仍靠 formula 文本解析**：同义词已经接入打分（`synonym_targets`），但词表里每个词映射到哪张表，取决于 `_tables_in` 能不能从 formula 里认出表——它只认 `SUM(orders.amount)`、`FROM orders` 两种写法。公式写成裸列或纯中文（如「下单次数>=2」）时就解析不出表，这个词自然也就映射不到任何表。修法是给指标加显式 `tables:` 字段，缺失时再回退到解析。
-* **检索主表仍可能漏**：指标依赖表和多轮锚定表已经能保底入场（`anchor_tables`），但**纯关键词命中的主表**没进 `top_n` 仍然补不回来——`join_closure` 只补桥接表，不补主表。
-* **锚定表的效果还没实测确认**：代码已接线，但「带锚定后第二轮 SQL 是否真的与第一轮不同」还没跑真机 A/B。这是判断多轮是否真正接通的唯一判据，跑通之前不能算已解决。
-* **消融对比待重跑**：上文只给了 D 版（完整版）单版实测。A / C / D 三版对比尚未在 nl2sql_shop + 逐值口径下跑过，检索与编排各自的贡献还没有数字。
-* **单表快速路径覆盖面有限**：只在「首轮 + 单表 + 非 debug」生效，多表题和多轮追问仍走 Agent 工具循环，延迟高一个量级。
-* **显式计划还没被评估验证**：`planner.py` 与 `--mode P` 已就位，但 `PLANNER_MODE` 默认 off。
-  计划合法率、平均步数、以及 P 相对 D 的准确率/耗时差，都要跑一遍 60 条才能定是否切 auto。
-* **失败分类的收益还没量化**：`failure.py` + 重规划已接入，但 D 版准确率有没有提升、
-  重规划救回了多少条、多花多少 token，都要跑一遍 60 条才知道。分类规则本身也可能分错，
-  需要在 `steps[].failure` 上做一次人工核对。
-* **多步能力缺用例集**：`query_sql` 已接进计划和编排，但现有 60 条全是单跳题，
-  结构上答不出「同比 / 环比 / Top-N 内占比」这类问题。没有多步用例集，
-  `PLANNER_MAX_QUERIES=2` 到底该不该开、开了值不值，都无法用数字回答——
-  这是 S4 遗留的唯一硬缺口，也是一切多步收益的前提。
-* **语义层只覆盖「已经写进词表的概念」**：维度靠 `metrics.yaml` 的 `dimensions` 段，
-  指标靠 `synonyms`。新黑话（「动销」「大盘」「客单」）仍然命中不了，
-  只是现在会退化成「指标未识别」而不是悄悄选错表。下一步是把维度词表从列注释里挖出来。
-* **多轮继承按「字段是否为空」判断**：能处理换指标、加过滤、改时间，
-  但用户想**清空**某个条件（「不管英国了」）时无法表达，只能当作新问题重来。
-* **计划还不消费 spec 做分解**：spec 已经进到规划提示词，`compare/trend/ratio`
-  会有分解提示，但计划仍只产出「检索 + 探路」，多个子目标最终怎么合成一条 SQL
-  还是交给主模型自由发挥。真正把子目标映射成 CTE 是下一步。
-* **会话状态存进程内存**：多副本部署需换 Redis。
+[MIT](LICENSE)
